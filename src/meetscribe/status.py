@@ -9,12 +9,16 @@ from .util import now_iso, read_json, write_json_atomic
 MARKER = ".transcribe_requested"
 RAW_TRACKS = ("mic.wav", "system.wav")
 ACTIVE_STATES = {"recording", "running", "done", "discarded"}
+# Что записано при старте записи и должно пережить все смены статуса: приложение, в котором шла встреча.
+STICKY = ("app",)
 
 
 def write_status(session_dir: Path, state: str, message: str = "", **extra) -> None:
     session_dir = Path(session_dir)
     session_dir.mkdir(parents=True, exist_ok=True)
-    data = {"state": state, "message": message, "updated_at": now_iso(), **extra}
+    old = read_status(session_dir)
+    data = {"state": state, "message": message, "updated_at": now_iso(),
+            **{k: old[k] for k in STICKY if old.get(k)}, **extra}
     write_json_atomic(session_dir / "status.json", data)
 
 
@@ -36,6 +40,7 @@ def sessions(recordings_dir: Path, limit: int | None = None) -> list[dict]:
         out.append({
             "session": d.name,
             "dir": str(d),
+            "app": st.get("app"),
             "state": st.get("state"),
             "message": st.get("message", ""),
             "unknown_speakers": st.get("unknown_speakers", 0),

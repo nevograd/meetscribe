@@ -4,17 +4,18 @@
 recordings = "../recordings"          # сюда рекордер пишет сессии, здесь же лежат mp3/txt/json
 voices     = "../voices/voices.json"  # база голосов (биометрия! не синхронизировать в облако)
 
-[app]                                  # как Watcher узнаёт, что идёт встреча
-# Имя приложения для встреч, его bundle ID и правило главного окна у каждого свои: впишите их в
-# config.local.toml (образец — config.local.example.toml). Подбор: `meetscribe windows`, `meetscribe calibrate`.
-owner_name         = ""                # имя приложения, как в списке окон (`meetscribe windows`)
-bundle_id          = ""                # bundle ID: osascript -e 'id of app "<имя приложения>"'
-title_regex        = ""                # пусто: встреча = любое подходящее окно приложения, кроме исключённых ниже
-exclude_title_regex = ""               # заголовок главного окна, если звонок идёт в отдельном окне: "^<имя приложения>$"
-min_width          = 300
-min_height         = 200
-require_on_screen  = false
-layer              = 0                 # 0 = обычные окна, -1 = не проверять
+# Приложения для встреч — как Watcher узнаёт, что идёт встреча, и чей звук писать. Они у каждого свои,
+# поэтому заданы не здесь, а в config.local.toml: по таблице [apps.<имя>] на приложение (образец —
+# config.local.example.toml; подбор правила окна — `meetscribe windows`, `meetscribe calibrate`).
+#   name                — как называть приложение в настройках, стенограмме и списке встреч (пусто — owner_name)
+#   owner_name          — имя приложения, как в списке окон (`meetscribe windows`)
+#   bundle_id           — osascript -e 'id of app "<имя приложения>"'; по нему пишется звук только этого приложения
+#   title_regex         — пусто: встреча = любое подходящее окно приложения, кроме исключённых
+#   exclude_title_regex — заголовок главного окна, если звонок идёт в отдельном окне: "^<имя приложения>$"
+#   min_width = 300, min_height = 200, require_on_screen = false, layer = 0 (0 — обычные окна, -1 — не проверять)
+#   enabled = true      — выключатель «Записывать встречи в…» из настроек приложения
+# Встреча — окно, подходящее под правило любого включённого приложения. Без owner_name и bundle_id хотя бы
+# у одного приложения автозапись не начинается. Старая секция [app] (одно приложение) читается как [apps.main].
 
 [recorder]
 binary      = "audiorec"

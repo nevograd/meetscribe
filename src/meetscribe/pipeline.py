@@ -16,11 +16,14 @@ from .merge import (absorb_low_speech, assign_words_to_speakers, build_utterance
                     drop_hallucinations, merge_tracks)
 from .models import Utterance
 from .render import low_speech, render_txt, speaker_counts, summary
-from .status import MARKER, write_status
+from .status import MARKER, read_status, write_status
 from .util import now_iso, read_json, write_json_atomic, write_text_atomic
 from .voices import VoiceDB, match_clusters
 
 SELF = "SELF"
+# Формат meeting.json. 2 — добавлено необязательное поле "app" (приложение, в котором шла встреча);
+# файлы версии 1 читаются как есть: поля нет — приложение неизвестно. Переписывать их не нужно.
+MEETING_VERSION = 2
 
 
 def _started_at(session_dir: Path) -> str:
@@ -239,8 +242,9 @@ class Pipeline:
         duration = max((audio.duration_s(p) for p in raw.values()), default=0.0)
 
         meeting = {
-            "version": 1,
+            "version": MEETING_VERSION,
             "session": name,
+            "app": read_status(session_dir).get("app"),      # в каком приложении шла встреча; None — неизвестно
             "started_at": _started_at(session_dir),
             "processed_at": now_iso(),
             "duration_s": round(duration, 1),

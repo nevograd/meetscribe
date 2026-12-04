@@ -33,7 +33,8 @@ public struct Notice: Equatable, Sendable {
         switch event {
         case "recording_started":
             return Notice(kind: .recordingStarted, title: "Запись началась",
-                          body: d["manual"]?.bool == true ? "Записываю по вашей команде." : "Идёт встреча.",
+                          body: (d["manual"]?.bool == true ? "Записываю по вашей команде." : "Идёт встреча.")
+                              + (d["app"]?.string.flatMap { $0.isEmpty ? nil : " Приложение: \($0)." } ?? ""),
                           session: session)
         case "mic_silent":
             return Notice(kind: .micSilent, title: "Микрофон вас не слышит",

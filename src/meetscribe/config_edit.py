@@ -1,9 +1,9 @@
 """Правка отдельных ключей config.toml с сохранением комментариев. Только стандартная библиотека
 (кроме tomli на Python 3.10).
 
-Настройки приложения пишут конфиг через `meetscribe config set`. Менять можно только ключи из EDITABLE,
-и каждое значение проверяется: bundle ID приложения встреч и правило окна подбираются вручную и проверяются на звонке,
-их приложение только показывает.
+Настройки приложения пишут конфиг через `meetscribe config set`. Менять можно только ключи из EDITABLE
+и выключатель приложения для встреч (`apps.<имя>.enabled`), и каждое значение проверяется: bundle ID
+приложения встреч и правило окна подбираются вручную и проверяются на звонке, их окно настроек только показывает.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib  # type: ignore
 
 from . import replacements as repl
-from .config import local_config_path
+from .config import LEGACY_APP_KEY, local_config_path
 from .util import nfc, write_text_atomic
 
 # Whisper берёт из подсказки только последние ~224 токена: длинный список терминов молча обрезается с начала.
@@ -120,25 +120,43 @@ LOCAL_KEYS = frozenset({"asr.glossary", "asr.replacements", "speakers.self_name"
 LOCAL_HEADER = ("# Личные настройки этого Mac: перекрывают config.toml по ключам. В git не попадают (.gitignore).\n"
                 "# Термины и словарь замен правятся в настройках приложения, раздел «Термины». Образец — config.local.example.toml.\n")
 _JSON_EXAMPLE = {"asr.replacements": '[{"to": "8Wave", "from": ["эйт-вейв", "эйтвэйв"]}]'}
-READONLY = ("app.owner_name", "app.bundle_id", "app.title_regex", "app.exclude_title_regex",
-            "app.min_width", "app.min_height", "app.layer", "app.require_on_screen", "paths.voices")
+READONLY = ("paths.voices",)
+# Выключатель «записывать встречи в этом приложении»: apps.<имя таблицы>.enabled. Остальное в [apps.<имя>]
+# (bundle ID, правило окна) правится только руками.
+APP_ENABLED = re.compile(r"apps\.([A-Za-z0-9_-]+)\.enabled")
 
 _VALUE = r'"(?:[^"\\]|\\.)*"|\'[^\']*\'|[^#\n]*?'
 _WRAP = 96
 
 
+def _spec(dotted: str) -> tuple[type, object]:
+    if dotted in EDITABLE:
+        return EDITABLE[dotted]
+    if APP_ENABLED.fullmatch(dotted):
+        return bool, _check_bool
+    raise ConfigEditError(f"ключ {dotted} менять нельзя. Можно: {', '.join(sorted(EDITABLE))}, apps.<имя>.enabled")
+
+
+def _split(dotted: str) -> tuple[str, str]:
+    """«asr.backend» -> («asr», «backend»); «apps.calls.enabled» -> («apps.calls», «enabled»)."""
+    section, key = dotted.rsplit(".", 1) if dotted.startswith("apps.") else dotted.split(".", 1)
+    return section, key
+
+
+def _table(data: dict, section: str) -> dict:
+    for part in section.split("."):
+        data = data.get(part, {}) if isinstance(data, dict) else {}
+    return data if isinstance(data, dict) else {}
+
+
 def validate(dotted: str, value):
     """Проверяет и приводит значение ключа; ConfigEditError, если ключ менять нельзя или значение не годится."""
-    if dotted not in EDITABLE:
-        raise ConfigEditError(f"ключ {dotted} менять нельзя. Можно: {', '.join(sorted(EDITABLE))}")
-    return EDITABLE[dotted][1](dotted, value)
+    return _spec(dotted)[1](dotted, value)
 
 
 def parse_value(dotted: str, text: str):
     """Значение из текста командной строки: true/false, строка или JSON-массив строк (для списков)."""
-    if dotted not in EDITABLE:
-        raise ConfigEditError(f"ключ {dotted} менять нельзя. Можно: {', '.join(sorted(EDITABLE))}")
-    kind = EDITABLE[dotted][0]
+    kind = _spec(dotted)[0]
     if kind is bool:
         low = text.strip().lower()
         if low in ("true", "1", "yes", "on", "да"):
@@ -228,9 +246,9 @@ def _array_end(lines: list[str], i: int, col: int) -> tuple[int, int]:
 def _defined_in(path: Path, dotted: str) -> bool:
     if not path.exists():
         return False
-    section, key = dotted.split(".", 1)
+    section, key = _split(dotted)
     try:
-        return key in tomllib.loads(path.read_text(encoding="utf-8")).get(section, {})
+        return key in _table(tomllib.loads(path.read_text(encoding="utf-8")), section)
     except (tomllib.TOMLDecodeError, AttributeError) as e:
         raise ConfigEditError(f"{path.name} не читается: {e}") from e
 
@@ -238,12 +256,49 @@ def _defined_in(path: Path, dotted: str) -> bool:
 def target_file(path: Path, dotted: str) -> Path:
     """В какой файл писать ключ: личные списки и всё, что уже перекрыто в config.local.toml, — туда."""
     local = local_config_path(path)
-    return local if dotted in LOCAL_KEYS or _defined_in(local, dotted) else Path(path)
+    personal = dotted in LOCAL_KEYS or dotted.startswith("apps.")      # какие приложения для встреч — тоже личное
+    return local if personal or _defined_in(local, dotted) else Path(path)
+
+
+def migrate_app_section(path: Path) -> bool:
+    """Старый формат -> новый в одном файле: заголовок [app] становится [apps.main], строки и комментарии
+    остаются. Пустую [app] (приложение не задано) не трогает. True — файл переписан."""
+    path = Path(path)
+    if not path.exists():
+        return False
+    text = path.read_text(encoding="utf-8")
+    try:
+        old = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigEditError(f"{path.name} не читается: {e}") from e
+    legacy = old.get("app")
+    if not isinstance(legacy, dict) or not (legacy.get("owner_name") or legacy.get("bundle_id")):
+        return False
+    if LEGACY_APP_KEY in old.get("apps", {}):
+        raise ConfigEditError(f"{path.name}: есть и старая секция [app], и [apps.{LEGACY_APP_KEY}] — оставьте одну")
+    new_text, n = re.subn(r"(?m)^(\s*)\[app\]", rf"\1[apps.{LEGACY_APP_KEY}]", text, count=1)
+    try:
+        new = tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigEditError(f"после переноса [app] {path.name} не читается: {e}") from e
+    if n != 1 or "app" in new or new.get("apps", {}).get(LEGACY_APP_KEY) != legacy:
+        raise ConfigEditError(f"не удалось перенести [app] в [apps.{LEGACY_APP_KEY}] в {path.name} — правьте файл вручную")
+    write_text_atomic(path, new_text)
+    return True
 
 
 def set_value(path: Path, dotted: str, value) -> None:
     """Меняет section.key настроек. path — основной config.toml; личные ключи уходят в config.local.toml."""
     validate(dotted, value)
+    m = APP_ENABLED.fullmatch(dotted)
+    if m:
+        from .config import load_config
+
+        if load_config(path).app_by_key(m.group(1)) is None:
+            raise ConfigEditError(f"{dotted}: приложения «{m.group(1)}» в настройках нет (таблица [apps.{m.group(1)}])")
+        # старая секция [app] и таблицы [apps.*] вместе не читаются — сначала переводим файлы в новый формат
+        for f in (Path(path), local_config_path(path)):
+            migrate_app_section(f)
     target = target_file(path, dotted)
     if target != Path(path) and not target.exists():
         write_text_atomic(target, LOCAL_HEADER)
@@ -253,7 +308,7 @@ def set_value(path: Path, dotted: str, value) -> None:
 def set_in_file(path: Path, dotted: str, value) -> None:
     """Меняет section.key именно в этом файле; комментарии и остальные строки остаются как были."""
     value = validate(dotted, value)
-    section, key = dotted.split(".", 1)
+    section, key = _split(dotted)
     path = Path(path)
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True) if path.exists() else []
     start_re = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*)")
@@ -294,7 +349,7 @@ def set_in_file(path: Path, dotted: str, value) -> None:
             lines.insert(header_at + 1, new)
     text = "".join(lines)
     try:
-        got = tomllib.loads(text).get(section, {}).get(key)
+        got = _table(tomllib.loads(text), section).get(key)
     except tomllib.TOMLDecodeError as e:
         raise ConfigEditError(f"после правки {path.name} не читается: {e}") from e
     if got != value:
@@ -313,8 +368,14 @@ def snapshot(path: Path) -> dict:
         values[dotted] = getattr(getattr(cfg, section), key)
     values["recordings_dir"] = str(cfg.recordings_dir)
     values["voices_path"] = str(cfg.voices_path)
+    # приложения для встреч: окно настроек показывает их и переключает только enabled
+    values["apps"] = [{"key": a.key, "name": a.title, "owner_name": a.owner_name, "bundle_id": a.bundle_id,
+                       "title_regex": a.title_regex, "exclude_title_regex": a.exclude_title_regex,
+                       "min_width": a.min_width, "min_height": a.min_height, "layer": a.layer,
+                       "require_on_screen": a.require_on_screen, "enabled": a.enabled, "configured": a.configured}
+                      for a in cfg.apps]
     return {"config": str(Path(path).resolve()), "local_config": str(local_config_path(Path(path).resolve())),
-            "values": values, "editable": sorted(EDITABLE),
+            "values": values, "editable": sorted(EDITABLE) + [f"apps.{a.key}.enabled" for a in cfg.apps],
             "limits": {"glossary_max_terms": GLOSSARY_MAX_TERMS, "glossary_max_term_len": GLOSSARY_MAX_TERM_LEN,
                        "glossary_max_chars": GLOSSARY_MAX_CHARS, "replacements_max_rules": repl.MAX_RULES,
                        "replacements_max_variants": repl.MAX_VARIANTS, "replacements_max_len": repl.MAX_LEN}}

@@ -1,5 +1,8 @@
 """Конечный автомат: окно встречи появилось -> запись, пропало -> стоп.
 
+Приложений для встреч может быть несколько (`[apps.<имя>]`): встреча — окно, подходящее под правило любого
+включённого. Пишется звук только того приложения, где встреча идёт; оно же записывается в статус сессии.
+
 Зависимости (список окон, рекордер, часы, уведомления, события, пауза, уровни, корзина) передаются
 снаружи — поэтому логика полностью тестируется без macOS.
 
@@ -21,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from .config import Config
+from .config import AppCfg, Config
 from .levels import MIC_SILENCE_DB, SYSTEM_SILENCE_DB
 from .status import write_status
 from .windows import WinInfo, window_matches
@@ -86,6 +89,9 @@ class Watcher:
         self._levels_done = False
         self._screen_allowed = True
         self._screen_checked = float("-inf")
+        self._app: AppCfg | None = None       # приложение, чей звук сейчас пишется
+        self._hit_key: str | None = None      # в каком приложении копятся опросы перед стартом
+        self._wins: list[WinInfo] = []
 
     @property
     def recording(self) -> bool:
@@ -94,6 +100,11 @@ class Watcher:
     @property
     def current_session(self) -> str | None:
         return self.session_dir.name if self.session_dir else None
+
+    @property
+    def current_app(self) -> str | None:
+        """Название приложения, из которого идёт запись."""
+        return self._app.title if self._app is not None and self.state == "recording" else None
 
     def command(self, name: str) -> None:
         if name not in COMMANDS:
@@ -113,29 +124,48 @@ class Watcher:
             self.problem = self._problem_code = None
             self.event("error_cleared", {})
 
-    def _presence(self, wins: list[WinInfo], now: float) -> tuple[bool, bool]:
-        """(есть окно встречи, «слепота»). Слепота — заголовки окон не видны: правило окна тогда
-        не отличит звонок от главного окна, и запись началась бы просто при открытом приложении встреч."""
-        app = self.cfg.app
-        if not app.owner_name or not app.bundle_id:
+    def _presence(self, wins: list[WinInfo], now: float) -> tuple[AppCfg | None, bool]:
+        """(приложение, в котором идёт встреча, «слепота»). Слепота — заголовки окон не видны: правило окна
+        тогда не отличит звонок от главного окна, и запись началась бы просто при открытом приложении встреч.
+
+        Если встреча идёт сразу в нескольких приложениях, выбирается то, которое уже пишется, иначе первое
+        по порядку в настройках."""
+        if not any(a.configured for a in self.cfg.apps):
             # Без имени приложения встречей считалось бы любое окно на экране.
-            self._set_problem("windows", "не задано приложение для встреч: впишите [app] owner_name и bundle_id "
+            self._set_problem("windows", "не задано приложение для встреч: впишите [apps.<имя>] owner_name и bundle_id "
                                          "в config.local.toml (образец — config.local.example.toml)")
-            return False, True
-        own = [w for w in wins if app.owner_name.lower() in w.owner.lower()]
-        matching = [w for w in own if window_matches(w, app)]
+            return None, True
         if self.screen_ok is not None and now - self._screen_checked >= self.SCREEN_CHECK_EVERY_S:
             self._screen_checked = now
             try:
                 self._screen_allowed = self.screen_ok() is not False
             except Exception:  # noqa: BLE001
                 self._screen_allowed = True
-        if not self._screen_allowed or (matching and not any(w.title for w in own)):
+        found, untitled = None, False
+        for app in self.cfg.active_apps:
+            own = [w for w in wins if app.owner_name.lower() in w.owner.lower()]
+            if not any(window_matches(w, app) for w in own):
+                continue
+            if not any(w.title for w in own):
+                untitled = True                 # у этого приложения заголовки не видны — ему не верим
+                continue
+            if found is None or (self._app is not None and app.key == self._app.key):
+                found = app
+        if not self._screen_allowed or (untitled and found is None):
             self._set_problem("screen_recording", "нет разрешения «Запись экрана»: заголовки окон не видны, "
                                                   "окно встречи не отличить от главного")
-            return False, True
+            return None, True
         self._clear_problem("screen_recording", "windows")
-        return bool(matching), False
+        return found, False
+
+    def _pick_app(self) -> AppCfg | None:
+        """Чей звук писать при ручном старте без окна встречи: первое включённое приложение, у которого сейчас
+        есть хоть одно окно (оно запущено), иначе просто первое включённое."""
+        apps = self.cfg.active_apps
+        for app in apps:
+            if any(app.owner_name.lower() in w.owner.lower() for w in self._wins):
+                return app
+        return apps[0] if apps else None
 
     # -- основной шаг ---------------------------------------------------------------
     def tick(self) -> None:
@@ -151,17 +181,21 @@ class Watcher:
                 self._list_error_notified = True
             self._set_problem("windows", f"не вижу окна: {e}")
             # команды пользователя выполняем и вслепую
+            self._wins = []
             if cmd in ("stop", "discard") and self.state == "recording":
                 self._user_stop(cmd, now)
             elif cmd == "record-now" and self.state == "idle":
                 self._start(now, manual=True)
             return
-        present, blind = self._presence(wins, now)
+        self._wins = wins
+        app, blind = self._presence(wins, now)
+        # во время записи встреча «на месте», только если она в том же приложении, чей звук пишется
+        present = app is not None and (self.state != "recording" or self._app is None or app.key == self._app.key)
 
         if self.state == "idle":
             if cmd == "record-now":
                 self._hold = False
-                self._start(now, manual=True)
+                self._start(now, manual=True, app=app)
                 return
             if not present:
                 self._restarts = 0
@@ -181,9 +215,14 @@ class Watcher:
                 return
             if now < self._cooldown_until:
                 return
-            self._hits = self._hits + 1 if present else 0
+            if app is None:
+                self._hits, self._hit_key = 0, None
+            elif app.key == self._hit_key:
+                self._hits += 1
+            else:                               # встреча появилась в другом приложении — счёт заново
+                self._hits, self._hit_key = 1, app.key
             if self._hits >= self.cfg.watch.start_after_polls:
-                self._start(now)
+                self._start(now, app=app)
             return
 
         # state == recording
@@ -215,10 +254,13 @@ class Watcher:
             n += 1
         return name
 
-    def _start(self, now: float, manual: bool = False) -> None:
+    def _start(self, now: float, manual: bool = False, app: AppCfg | None = None) -> None:
+        app = app or self._pick_app()
         name = self._unique_name()
         try:
-            self.session_dir = self.recorder.start(name)
+            if app is None:
+                raise RuntimeError("нет включённого приложения для встреч — нечей звук писать (Настройки или config.local.toml)")
+            self.session_dir = self.recorder.start(name, app.bundle_id)
         except Exception as e:  # noqa: BLE001
             self.log(f"запись не стартовала: {e}")
             self.notify("meetscribe: запись не началась", str(e)[:200])
@@ -228,6 +270,7 @@ class Watcher:
             self._set_problem("recorder", f"запись не началась: {str(e)[:200]}")
             return
         self.state = "recording"
+        self._app = app
         self._started = now
         self._last_seen = now
         self._manual = manual
@@ -236,11 +279,11 @@ class Watcher:
         self.started_at = self.wall().astimezone().isoformat(timespec="seconds")
         self._clear_problem("recorder")
         # pid рекордера нужен, чтобы после аварии движка найти и остановить осиротевший рекордер (daemon.recover)
-        write_status(self.session_dir, "recording", "идёт запись",
+        write_status(self.session_dir, "recording", "идёт запись", app=app.title,
                      recorder_pid=getattr(getattr(self.recorder, "proc", None), "pid", None))
-        self.log(f"запись началась: {name}" + (" (вручную)" if manual else ""))
+        self.log(f"запись началась: {name}, приложение «{app.title}»" + (" (вручную)" if manual else ""))
         self.notify("meetscribe", "Запись встречи началась")
-        self.event("recording_started", {"session": name, "manual": manual})
+        self.event("recording_started", {"session": name, "manual": manual, "app": app.title})
 
     def _finish(self, reason: str, now: float, discard: bool = False, stop_timeout: float | None = None) -> None:
         sd = self.session_dir
@@ -274,7 +317,8 @@ class Watcher:
         self.state = "idle"
         self.session_dir = None
         self.started_at = None
-        self._hits = 0
+        self._app = None
+        self._hits, self._hit_key = 0, None
         self._manual = False
         self.event("recording_stopped", {"session": name, "reason": reason, "duration_s": round(duration, 1),
                                          "result": result, "trash": str(trash) if trash else None})
@@ -289,7 +333,7 @@ class Watcher:
 
     def _on_unexpected_exit(self, now: float, present: bool) -> None:
         rc = self.recorder.returncode
-        name = self.current_session
+        name, app = self.current_session, self._app
         if now - self._started >= self.STABLE_AFTER_S:
             self._restarts = 0
         self.log(f"рекордер неожиданно завершился (код {rc})")
@@ -298,7 +342,7 @@ class Watcher:
         self.event("recorder_crashed", {"session": name, "rc": rc})
         if present and self._restarts < self.MAX_RESTARTS:
             self._restarts += 1
-            self._start(now)
+            self._start(now, app=app)
 
     def _stalled_tracks(self, now: float) -> dict[str, float]:
         """Дорожки, которые перестали расти: {"system": сколько секунд стоит}. Пусто — запись идёт."""
@@ -320,7 +364,7 @@ class Watcher:
         return {t: now - self._grew_at[t] for t in self._sizes if now - self._grew_at[t] >= limit}
 
     def _on_hang(self, now: float, present: bool, stalled: dict[str, float]) -> None:
-        name, manual = self.current_session, self._manual
+        name, manual, app = self.current_session, self._manual, self._app
         if now - self._started >= self.STABLE_AFTER_S:      # сбой раз в полчаса — не «подряд»
             self._restarts = 0
         tracks = sorted(stalled)
@@ -334,7 +378,7 @@ class Watcher:
         self.event("recorder_hung", {"session": name, "tracks": tracks, "idle_s": round(idle), "restarted": restart})
         if restart:
             self._restarts += 1
-            self._start(now, manual=manual)
+            self._start(now, manual=manual, app=app)
         else:
             # Перезапуски подряд не помогли: без паузы запись стартовала бы и висла каждые ~20 с, плодя пустые сессии.
             self._cooldown_until = now + self.HANG_GIVE_UP_COOLDOWN_S

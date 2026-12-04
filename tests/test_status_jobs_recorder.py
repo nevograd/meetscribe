@@ -19,7 +19,7 @@ def mk(rec, name, tracks=("mic.wav", "system.wav"), age=100):
 
 
 def test_build_command(cfg):
-    cmd = build_command(cfg, cfg.recordings_dir, "S1")
+    cmd = build_command(cfg, cfg.recordings_dir, "S1", cfg.apps[0].bundle_id)
     assert cmd[:2] == ["audiorec", "record"]
     assert cmd[cmd.index("--include-app") + 1] == "ru.example.calls"
     assert cmd[cmd.index("--sample-rate") + 1] == "16000"

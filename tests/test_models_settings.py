@@ -113,7 +113,7 @@ def test_glossary_edit_on_real_config_changes_only_glossary(tmp_path):
     after = p.read_text(encoding="utf-8")
     new = load_config(p)
     assert new.asr.glossary == old.asr.glossary + ["Новый термин"]
-    assert new.asr.hallucination_patterns == old.asr.hallucination_patterns and new.app == old.app
+    assert new.asr.hallucination_patterns == old.asr.hallucination_patterns and new.apps == old.apps
     kept = [line for line in before.splitlines() if "glossary" not in line and line in after.splitlines()]
     assert len(kept) >= len(before.splitlines()) - 3            # изменились только строки массива терминов
     assert [l for l in before.splitlines() if l.lstrip().startswith("#")] == \
@@ -599,5 +599,5 @@ def test_meeting_records_the_model_that_actually_ran(cfg):
     sd = setup(cfg)
     meeting = Pipeline(cfg, asr=Named(), diarizer=FakeDiar(), log=lambda s: None).process(sd)
     assert meeting["asr"] == {"backend": "gigaam", "model": "istupakov/gigaam-v3-onnx (v3_e2e_rnnt)"}
-    assert set(meeting) == {"version", "session", "started_at", "processed_at", "duration_s", "language", "asr",
-                            "notes", "speakers", "utterances"} and meeting["version"] == 1       # формат прежний
+    assert set(meeting) == {"version", "session", "app", "started_at", "processed_at", "duration_s", "language",
+                            "asr", "notes", "speakers", "utterances"} and meeting["version"] == 2       # версия 2 = версия 1 + поле app

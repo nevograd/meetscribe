@@ -131,6 +131,6 @@ public enum MenuModel {
         if let mp3 = s.mp3 { children.append(MenuEntry("Открыть запись (mp3)", .open(path: mp3))) }
         children.append(MenuEntry("Показать в Finder", .reveal(path: s.dir)))
         if s.hasUnnamed { children.append(MenuEntry("Кто это?…", .who(session: s.session))) }
-        return MenuEntry("\(SessionInfo.prettyName(s.session)) — \(s.summary)", children: children)
+        return MenuEntry(s.menuTitle, children: children)
     }
 }

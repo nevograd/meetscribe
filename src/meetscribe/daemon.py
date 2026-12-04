@@ -172,7 +172,7 @@ def run(cfg: Config, status_json: bool = False) -> int:
         base = {"paused_until": control.paused_until(), "auto_record": cfg.watch.auto_record}
         if watcher.recording:
             return {"state": "recording", "session": watcher.current_session, "since": watcher.started_at,
-                    "progress": None, "message": "идёт запись", **base}
+                    "progress": None, "message": "идёт запись", "app": watcher.current_app, **base}
         if jobs.current is not None:
             st = read_status(jobs.current)
             return {"state": "processing", "session": jobs.current.name, "since": jobs.started_at,
@@ -184,6 +184,8 @@ def run(cfg: Config, status_json: bool = False) -> int:
             msg = "автозапись выключена"
         elif base["paused_until"]:
             msg = "автозапись на паузе"
+        elif not cfg.active_apps:
+            msg = "все приложения для встреч выключены в настройках"
         else:
             msg = "жду встречу"
         return {"state": "idle", "session": None, "since": None, "progress": None, "message": msg, **base}
@@ -199,7 +201,9 @@ def run(cfg: Config, status_json: bool = False) -> int:
 
     rep.log(f"meetscribe watch: записи в {rec_dir}")
     rep.event("started", {"recordings": str(rec_dir), "voices": str(cfg.voices_path), "pid": os.getpid(),
-                          "screen_capture": screen_capture_allowed(), "bundle_id": cfg.app.bundle_id})
+                          "screen_capture": screen_capture_allowed(),
+                          "apps": [a.title for a in cfg.active_apps]})
+    rep.log("приложения для встреч: " + (", ".join(f"«{a.title}»" for a in cfg.active_apps) or "ни одного включённого"))
     if cfg.output.raw_keep_days > 0:
         rep.log(f"сырые дорожки (mic.wav, system.wav) удаляются через {cfg.output.raw_keep_days} дн. после готовой стенограммы")
     parent = os.getppid()

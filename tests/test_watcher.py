@@ -16,12 +16,14 @@ class FakeRecorder:
         self._alive = False
         self.returncode = None
         self.started: list[str] = []
+        self.bundles: list[str] = []          # чей звук просили писать — по одному на каждый старт
         self.fail_start = False
 
-    def start(self, name):
+    def start(self, name, bundle_id):
         if self.fail_start:
             raise RuntimeError("нет разрешения")
         self.started.append(name)
+        self.bundles.append(bundle_id)
         self._alive = True
         self.returncode = None
         d = self.cfg.recordings_dir / name
@@ -58,7 +60,7 @@ class Env:
 
 
 def test_window_rule(cfg):
-    app = cfg.app
+    app = cfg.apps[0]
     assert window_matches(win(), app)
     assert not window_matches(win(owner="Safari"), app)
     assert not window_matches(win(w=100), app)

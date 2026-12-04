@@ -109,6 +109,7 @@ def render_txt(meeting: dict, low_speech_s: float = LOW_SPEECH_S) -> str:
     head = [
         f"# Встреча {meeting.get('session', '')}",
         f"# Начало: {meeting.get('started_at', '?')}; длительность {fmt_ts(dur)}",
+        *([f"# Приложение: {meeting['app']}"] if meeting.get("app") else []),
         "# Участники:",
         *_participants(meeting, low_speech_s),
         "",
