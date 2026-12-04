@@ -31,7 +31,7 @@ func selftest() -> Int32 {
         print("meetscribe config get: ОШИБКА (код \(config.code)): \(config.failure)")
         return 1
     }
-    print("meetscribe config get: папка записей \(snapshot.string("recordings_dir")), приложение встреч = \(snapshot.string("app.bundle_id"))")
+    print("meetscribe config get: папка записей \(snapshot.string("recordings_dir")), приложений для встреч: \(snapshot.apps.count), включено: \(snapshot.apps.filter { $0.enabled && $0.configured }.count)")
     // Настройки: модели распознавания, термины, люди — на настоящем выводе движка.
     let models = EngineCLI.run(engine, ["models", "list", "--json"])
     guard let modelList = models.decode(ModelList.self) else {

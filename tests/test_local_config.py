@@ -115,8 +115,8 @@ def test_repo_ships_a_template_and_no_personal_lists():
     from meetscribe.config import tomllib
     shared = tomllib.loads(main_text)
     assert shared["asr"]["glossary"] == []
-    app = shared["app"]                                                         # приложение для встреч — тоже личное
-    assert app["owner_name"] == app["bundle_id"] == app["title_regex"] == app["exclude_title_regex"] == ""
+    assert "app" not in shared and "apps" not in shared                         # приложения для встреч — тоже личное
+    assert load_config(ROOT / "config.toml").apps == [] if not (ROOT / "config.local.toml").exists() else True
     ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
     assert "config.local.toml" in ignored
     example = ROOT / "config.local.example.toml"
@@ -128,6 +128,9 @@ def test_template_works_as_a_local_file(tmp_path):
     shutil.copy(ROOT / "config.local.example.toml", tmp_path / "config.local.toml")
     c = load_config(tmp_path / "config.toml")
     assert c.asr.glossary and c.asr.replacements                                # образец читается и что-то задаёт
-    assert c.app.owner_name and c.app.bundle_id and c.app.exclude_title_regex
+    calls, standup = c.apps
+    assert calls.key == "calls" and calls.configured and calls.enabled and calls.exclude_title_regex
+    assert standup.title == "Планёрка" and standup.configured and not standup.enabled
+    assert [a.key for a in c.active_apps] == ["calls"]
     from meetscribe import replacements as repl
     assert repl.normalize(c.asr.replacements) == c.asr.replacements             # и словарь в нём годный

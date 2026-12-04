@@ -15,7 +15,7 @@ class RecorderError(RuntimeError):
     pass
 
 
-def build_command(cfg: Config, out_dir: Path, session_name: str) -> list[str]:
+def build_command(cfg: Config, out_dir: Path, session_name: str, bundle_id: str) -> list[str]:
     cmd = [
         cfg.recorder.binary,
         "record",
@@ -23,8 +23,8 @@ def build_command(cfg: Config, out_dir: Path, session_name: str) -> list[str]:
         "--session-name", session_name,
         "--sample-rate", str(cfg.recorder.sample_rate),
     ]
-    if cfg.app.bundle_id:
-        cmd += ["--include-app", cfg.app.bundle_id]
+    if bundle_id:
+        cmd += ["--include-app", bundle_id]
     cmd += list(cfg.recorder.extra_args)
     return cmd
 
@@ -46,11 +46,12 @@ class Recorder:
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    def start(self, session_name: str) -> Path:
-        if not self.cfg.app.bundle_id:
+    def start(self, session_name: str, bundle_id: str) -> Path:
+        """Начинает запись: микрофон и звук одного приложения (того, где идёт встреча)."""
+        if not bundle_id:
             raise RecorderError(
-                "не задан [app] bundle_id приложения встреч (config.local.toml) — без него записалось бы звучание "
-                "всей системы. Узнать: osascript -e 'id of app \"<имя приложения>\"'"
+                "не задан bundle_id приложения встреч ([apps.<имя>] в config.local.toml) — без него записалось бы "
+                "звучание всей системы. Узнать: osascript -e 'id of app \"<имя приложения>\"'"
             )
         if shutil.which(self.cfg.recorder.binary) is None:
             raise RecorderError(f"не найден {self.cfg.recorder.binary} (brew install pmoust/audiorec/audiorec)")
@@ -60,7 +61,7 @@ class Recorder:
         log_dir.mkdir(exist_ok=True)
         self._log_path = log_dir / f"{session_name}.log"
         self._log_fh = open(self._log_path, "ab")
-        cmd = build_command(self.cfg, out_dir, session_name)
+        cmd = build_command(self.cfg, out_dir, session_name, bundle_id)
         self.proc = subprocess.Popen(
             cmd, stdout=self._log_fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             start_new_session=True,

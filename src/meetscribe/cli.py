@@ -34,8 +34,16 @@ def cmd_doctor(cfg: Config, args) -> int:
 
     line(shutil.which("ffmpeg") is not None, "конвертер звука", "brew install ffmpeg")
     line(shutil.which(cfg.recorder.binary) is not None, "рекордер", "brew install pmoust/audiorec/audiorec")
-    line(bool(cfg.app.owner_name), "[app] owner_name задан", "имя приложения для встреч — в config.local.toml (см. meetscribe windows)")
-    line(bool(cfg.app.bundle_id), "[app] bundle_id задан", "в config.local.toml; узнать: osascript -e 'id of app \"<имя приложения>\"'")
+    line(bool(cfg.apps), "приложение для встреч задано",
+         "впишите [apps.<имя>] в config.local.toml (образец — config.local.example.toml; окна — meetscribe windows)")
+    for a in cfg.apps:
+        # выключенное приложение записи не мешает — его пробелы только показываем
+        line(bool(a.owner_name), f"[apps.{a.key}] owner_name задан", "имя приложения, как в списке окон (meetscribe windows)",
+             optional=not a.enabled)
+        line(bool(a.bundle_id), f"[apps.{a.key}] bundle_id задан", "узнать: osascript -e 'id of app \"<имя приложения>\"'",
+             optional=not a.enabled)
+    line(bool(cfg.active_apps) or not cfg.apps, "хотя бы одно приложение для встреч включено",
+         "включите в настройках приложения или enabled = true в config.local.toml")
     # Пакет выбранной модели распознавания обязателен, остальных — нет (их можно выбрать в настройках позже).
     asr_mods = {"whisper_mlx": ("mlx_whisper", "whisper"), "parakeet": ("parakeet_mlx", "parakeet"),
                 "gigaam": ("onnx_asr", "gigaam")}
@@ -71,17 +79,24 @@ def cmd_windows(cfg: Config, args) -> int:
     if wins and not any(w.title for w in wins):
         print("ВНИМАНИЕ: у всех окон пустой заголовок — выдайте этому терминалу «Запись экрана» "
               "(Системные настройки → Конфиденциальность и безопасность).", file=sys.stderr)
+    apps = [a for a in cfg.apps if a.configured]
     for w in wins:
         if args.owner and args.owner.lower() not in w.owner.lower():
             continue
-        mark = "  <== подходит под правило" if window_matches(w, cfg.app) else ""
+        hit = next((a for a in apps if window_matches(w, a)), None)
+        mark = ""
+        if hit is not None:
+            mark = f"  <== подходит под правило [apps.{hit.key}]" + ("" if hit.enabled else " (приложение выключено)")
         print(json.dumps(w.to_dict(), ensure_ascii=False) + mark)
     return 0
 
 
 def cmd_calibrate(cfg: Config, args) -> int:
     from .windows import diff_windows, list_windows
-    owner = args.owner or cfg.app.owner_name
+    owner = args.owner or next((a.owner_name for a in cfg.apps if a.owner_name), "")
+    if not owner:
+        print("не знаю, чьи окна смотреть: укажите --owner <имя приложения, как в списке окон>", file=sys.stderr)
+        return 2
     input("1/2 Выйдите из встречи (главное окно можно оставить), нажмите Enter... ")
     before = list_windows()
     input("2/2 Войдите во встречу (дождитесь, пока окно звонка откроется), нажмите Enter... ")
@@ -94,7 +109,7 @@ def cmd_calibrate(cfg: Config, args) -> int:
     for w in after:
         if owner.lower() in w.owner.lower():
             print(" ", json.dumps(w.to_dict(), ensure_ascii=False))
-    print("\nНа основе этого задайте в config.local.toml [app] title_regex / exclude_title_regex / min_width / min_height / layer.")
+    print("\nНа основе этого задайте в config.local.toml [apps.<имя>] title_regex / exclude_title_regex / min_width / min_height / layer.")
     return 0
 
 
@@ -199,7 +214,7 @@ def cmd_list(cfg: Config, args) -> int:
     for d in sorted(root.iterdir()) if root.is_dir() else []:
         if d.is_dir() and not d.name.startswith((".", "_")):
             st = read_status(d)
-            print(f"{d.name}\t{st.get('state', '-')}\t{st.get('message', '')}")
+            print(f"{d.name}\t{st.get('state', '-')}\t{st.get('app') or '-'}\t{st.get('message', '')}")
     return 0
 
 
@@ -399,7 +414,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--owner", default="")
     p.set_defaults(fn=cmd_windows)
     p = sub.add_parser("calibrate", help="подобрать правило окна встречи")
-    p.add_argument("--owner", default="")
+    p.add_argument("--owner", default="", help="имя приложения, как в списке окон; по умолчанию — первое из настроек")
     p.set_defaults(fn=cmd_calibrate)
     p = sub.add_parser("watch", help="демон: запись по окну + обработка")
     p.add_argument("--status-json", action="store_true",

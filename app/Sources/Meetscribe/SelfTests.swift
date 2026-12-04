@@ -73,6 +73,22 @@ import MeetscribeCore
     let terms0 = m.glossary, people0 = m.people.map(\.name), backend0 = m.snapshot?.string("asr.backend") ?? ""
     print("загружено: моделей \(m.models.count), терминов \(terms0.count), людей \(people0.count), модель \(backend0)")
 
+    print("приложения для встреч:")
+    func appEnabled(_ key: String) -> Bool? {
+        EngineCLI.run(engine, ["config", "get"]).decode(ConfigSnapshot.self)?.apps.first { $0.key == key }?.enabled
+    }
+    if let app = m.apps.first(where: { $0.configured }) {
+        let was = app.enabled
+        m.setApp(app.key, enabled: !was)
+        _ = wait("выключатель приложения", { appEnabled(app.key) == !was && m.note != nil })
+        check(m.apps.first { $0.key == app.key }?.enabled == !was && m.error == nil, "«записывать встречи в \(app.key)» переключён на \(!was)")
+        m.setApp(app.key, enabled: was)
+        _ = wait("возврат выключателя", { appEnabled(app.key) == was })
+        check(appEnabled(app.key) == was && m.apps.count == (m.snapshot?.apps.count ?? -1), "возвращён на \(was), приложений в списке \(m.apps.count)")
+    } else {
+        print("  пропуск: в настройках нет приложения с заданными именем и bundle ID")
+    }
+
     print("термины:")
     m.newTerm = "  Papaya   Tree "
     m.addTerm()

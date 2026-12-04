@@ -20,14 +20,26 @@ class PathsCfg:
 
 @dataclass
 class AppCfg:
-    owner_name: str = ""
-    bundle_id: str = ""
+    """Одно приложение для встреч: таблица [apps.<key>] — как его узнать и какое окно считать встречей."""
+    key: str = ""                 # имя таблицы; в самой таблице не пишется
+    name: str = ""                # как называть в настройках, стенограмме и списке встреч; пусто — owner_name
+    owner_name: str = ""          # имя приложения, как в списке окон
+    bundle_id: str = ""           # по нему рекордер берёт звук только этого приложения
     title_regex: str = ""
     exclude_title_regex: str = ""
     min_width: int = 300
     min_height: int = 200
     require_on_screen: bool = False
     layer: int = 0
+    enabled: bool = True          # выключенное приложение автозапись не запускает
+
+    @property
+    def title(self) -> str:
+        return self.name or self.owner_name or self.key
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.owner_name and self.bundle_id)
 
 
 @dataclass
@@ -112,7 +124,7 @@ class OutputCfg:
 class Config:
     root: Path
     paths: PathsCfg = field(default_factory=PathsCfg)
-    app: AppCfg = field(default_factory=AppCfg)
+    apps: list[AppCfg] = field(default_factory=list)
     recorder: RecorderCfg = field(default_factory=RecorderCfg)
     watch: WatchCfg = field(default_factory=WatchCfg)
     asr: AsrCfg = field(default_factory=AsrCfg)
@@ -129,14 +141,23 @@ class Config:
         return (self.root / self.paths.voices).resolve()
 
     @property
+    def active_apps(self) -> list[AppCfg]:
+        """Приложения, по окнам которых начинается запись: включённые и с заданными owner_name и bundle_id."""
+        return [a for a in self.apps if a.enabled and a.configured]
+
+    def app_by_key(self, key: str) -> AppCfg | None:
+        return next((a for a in self.apps if a.key == key), None)
+
+    @property
     def models_state_path(self) -> Path:
         """Какие модели распознавания прошли проверочный прогон (`meetscribe compare`)."""
         return self.root / "models_checked.json"
 
 
+LEGACY_APP_KEY = "main"       # под этим именем читается старая секция [app] (один формат до списка приложений)
+
 _SECTIONS = {
     "paths": PathsCfg,
-    "app": AppCfg,
     "recorder": RecorderCfg,
     "watch": WatchCfg,
     "asr": AsrCfg,
@@ -147,7 +168,7 @@ _SECTIONS = {
 
 
 def _build(cls: type, data: dict[str, Any], where: str, files: str = "config.toml"):
-    known = {f.name for f in fields(cls)}
+    known = {f.name for f in fields(cls)} - ({"key"} if cls is AppCfg else set())
     unknown = set(data) - known
     if unknown:
         raise ValueError(f"{files}: неизвестные ключи в [{where}]: {sorted(unknown)}")
@@ -157,8 +178,9 @@ def _build(cls: type, data: dict[str, Any], where: str, files: str = "config.tom
 def local_config_path(path: Path) -> Path:
     """Личный файл рядом с конфигом: config.toml -> config.local.toml.
 
-    В нём то, что не должно попадать в git: приложение для встреч, термины, словарь замен, своё имя.
-    Его значения перекрывают config.toml по ключам. Образец — config.local.example.toml.
+    В нём то, что не должно попадать в git: приложения для встреч, термины, словарь замен, своё имя.
+    Его значения перекрывают config.toml по ключам (у приложений — по ключам каждой таблицы [apps.<имя>]).
+    Образец — config.local.example.toml.
     """
     path = Path(path)
     return path.with_name(f"{path.stem}.local{path.suffix}")
@@ -167,10 +189,45 @@ def local_config_path(path: Path) -> Path:
 def _read_toml(path: Path) -> dict[str, Any]:
     with open(path, "rb") as f:
         raw = tomllib.load(f)
-    unknown = set(raw) - set(_SECTIONS)
+    unknown = set(raw) - set(_SECTIONS) - {"app", "apps"}
     if unknown:
         raise ValueError(f"{path.name}: неизвестные секции {sorted(unknown)}")
     return raw
+
+
+def _merge(raw: dict[str, Any], over: dict[str, Any]) -> None:
+    """Накладывает личный файл на общий: по ключам секций, а у [apps.<имя>] — по ключам каждой таблицы."""
+    for section, values in over.items():
+        base = dict(raw.get(section, {}))
+        if section == "apps":
+            for key, table in values.items():
+                old = base.get(key, {})
+                base[key] = {**old, **table} if isinstance(old, dict) and isinstance(table, dict) else table
+        else:
+            base.update(values)
+        raw[section] = base
+
+
+def _build_apps(raw: dict[str, Any], files: str) -> list[AppCfg]:
+    """Таблицы [apps.<имя>] в порядке файла. Старая секция [app] читается как одно приложение (миграция формата)."""
+    tables = raw.get("apps", {})
+    if not isinstance(tables, dict):
+        raise ValueError(f"{files}: [apps] — это таблицы [apps.<имя>], а не {type(tables).__name__}")
+    tables = dict(tables)
+    legacy = raw.get("app") or {}
+    _build(AppCfg, legacy, "app", files)                             # опечатка в ключе — ошибка и в старой секции
+    if legacy.get("owner_name") or legacy.get("bundle_id"):          # пустая [app] — «приложение не задано»
+        if LEGACY_APP_KEY in tables:
+            raise ValueError(f"{files}: есть и старая секция [app], и [apps.{LEGACY_APP_KEY}] — оставьте одну")
+        tables = {LEGACY_APP_KEY: legacy, **tables}
+    out = []
+    for key, data in tables.items():
+        if not isinstance(data, dict):
+            raise ValueError(f"{files}: [apps.{key}] должна быть таблицей")
+        app = _build(AppCfg, data, f"apps.{key}", files)
+        app.key = key
+        out.append(app)
+    return out
 
 
 def default_config_path() -> Path:
@@ -187,7 +244,6 @@ def load_config(path: Path | None = None) -> Config:
     local = local_config_path(path)
     if local.exists():                                   # личные настройки перекрывают общие по ключам
         files = f"{path.name} / {local.name}"
-        for section, values in _read_toml(local).items():
-            raw[section] = {**raw.get(section, {}), **values}
+        _merge(raw, _read_toml(local))
     kwargs = {name: _build(cls, raw.get(name, {}), name, files) for name, cls in _SECTIONS.items()}
-    return Config(root=path.resolve().parent, **kwargs)
+    return Config(root=path.resolve().parent, apps=_build_apps(raw, files), **kwargs)

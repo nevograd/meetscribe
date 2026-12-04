@@ -10,17 +10,21 @@ public struct SessionInfo: Codable, Equatable, Sendable, Identifiable {
     public var lowSpeechSpeakers: Int?
     public var txt: String?
     public var mp3: String?
+    /// В каком приложении шла встреча; nil — неизвестно (записана до того, как это стало сохраняться).
+    public var app: String?
 
     public var id: String { session }
 
     enum CodingKeys: String, CodingKey {
-        case session, dir, state, message, txt, mp3
+        case session, dir, state, message, txt, mp3, app
         case unknownSpeakers = "unknown_speakers"
         case lowSpeechSpeakers = "low_speech_speakers"
     }
 
     public init(session: String, dir: String, state: String? = nil, message: String? = nil,
-                unknownSpeakers: Int? = nil, lowSpeechSpeakers: Int? = nil, txt: String? = nil, mp3: String? = nil) {
+                unknownSpeakers: Int? = nil, lowSpeechSpeakers: Int? = nil, txt: String? = nil, mp3: String? = nil,
+                app: String? = nil) {
+        self.app = app
         self.session = session
         self.dir = dir
         self.state = state
@@ -54,6 +58,12 @@ public struct SessionInfo: Codable, Equatable, Sendable, Identifiable {
         case "discarded": return "не обрабатывается"
         default: return txt != nil ? "стенограмма готова" : "нет статуса"
         }
+    }
+
+    /// Строка для списка «Последние встречи»: время, приложение (если известно), состояние.
+    public var menuTitle: String {
+        let name = app.flatMap { $0.isEmpty ? nil : $0 }.map { ", \($0)" } ?? ""
+        return "\(SessionInfo.prettyName(session))\(name) — \(summary)"
     }
 
     /// Есть ли кого называть в окне «Кто это?» (включая спикеров с малой речью — их можно послушать и подписать).
@@ -139,6 +149,62 @@ public struct ConfigSnapshot: Codable, Equatable, Sendable {
     public func limit(_ key: String, default fallback: Int) -> Int { limits?[key] ?? fallback }
     public func bool(_ key: String) -> Bool { values[key]?.bool ?? false }
     public func int(_ key: String) -> Int { values[key]?.int ?? 0 }
+    /// Приложения для встреч (`values["apps"]`), в порядке настроек.
+    public var apps: [MeetingApp] { MeetingApp.parse(values["apps"]) }
+}
+
+/// Приложение для встреч из `config get`. Окно настроек показывает их и переключает только «записывать».
+public struct MeetingApp: Equatable, Sendable, Identifiable {
+    public var key: String
+    public var name: String
+    public var bundleID: String
+    public var titleRegex: String
+    public var excludeTitleRegex: String
+    public var minWidth: Int
+    public var minHeight: Int
+    public var layer: Int
+    public var enabled: Bool
+    /// Заданы имя в списке окон и bundle ID; без них приложение не записывается, сколько ни включай.
+    public var configured: Bool
+
+    public var id: String { key }
+    /// Ключ для `meetscribe config set`.
+    public var enabledKey: String { "apps.\(key).enabled" }
+
+    public init(key: String, name: String, bundleID: String = "", titleRegex: String = "", excludeTitleRegex: String = "",
+                minWidth: Int = 300, minHeight: Int = 200, layer: Int = 0, enabled: Bool = true, configured: Bool = true) {
+        self.key = key
+        self.name = name
+        self.bundleID = bundleID
+        self.titleRegex = titleRegex
+        self.excludeTitleRegex = excludeTitleRegex
+        self.minWidth = minWidth
+        self.minHeight = minHeight
+        self.layer = layer
+        self.enabled = enabled
+        self.configured = configured
+    }
+
+    public static func parse(_ value: JSONValue?) -> [MeetingApp] {
+        guard case .array(let items)? = value else { return [] }
+        return items.compactMap { item in
+            guard case .object(let o) = item, let key = o["key"]?.string, !key.isEmpty else { return nil }
+            let name = o["name"]?.string ?? ""
+            return MeetingApp(key: key, name: name.isEmpty ? key : name, bundleID: o["bundle_id"]?.string ?? "",
+                              titleRegex: o["title_regex"]?.string ?? "", excludeTitleRegex: o["exclude_title_regex"]?.string ?? "",
+                              minWidth: o["min_width"]?.int ?? 0, minHeight: o["min_height"]?.int ?? 0, layer: o["layer"]?.int ?? 0,
+                              enabled: o["enabled"]?.bool ?? true, configured: o["configured"]?.bool ?? true)
+        }
+    }
+
+    /// Правило окна встречи словами — для строки «только просмотр».
+    public var rule: String {
+        var parts = [titleRegex.isEmpty ? "любое окно" : "заголовок подходит под «\(titleRegex)»"]
+        if !excludeTitleRegex.isEmpty { parts.append("кроме «\(excludeTitleRegex)»") }
+        parts.append("не мельче \(minWidth)×\(minHeight)")
+        if layer >= 0 { parts.append("слой \(layer)") }
+        return parts.joined(separator: ", ")
+    }
 }
 
 /// Где лежит движок и как его запускать.

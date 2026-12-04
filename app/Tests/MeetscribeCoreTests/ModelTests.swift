@@ -30,10 +30,13 @@ import Testing
     }
 
     @Test func configJSON() throws {
-        let json = #"{"config": "/p/config.toml", "values": {"paths.recordings": "../recordings", "speakers.self_name": "Андрей", "watch.auto_record": true, "watch.auto_process": true, "output.delete_raw": false, "app.owner_name": "Созвон", "app.bundle_id": "com.example.calls", "app.title_regex": "", "app.exclude_title_regex": "^Созвон$", "app.min_width": 300, "app.min_height": 200, "app.layer": 0, "app.require_on_screen": false, "paths.voices": "../voices/voices.json", "recordings_dir": "/p/recordings", "voices_path": "/p/voices/voices.json"}, "editable": ["output.delete_raw", "paths.recordings", "speakers.self_name", "watch.auto_process", "watch.auto_record"]}"#
+        let json = #"{"config": "/p/config.toml", "values": {"paths.recordings": "../recordings", "speakers.self_name": "Андрей", "watch.auto_record": true, "watch.auto_process": true, "output.delete_raw": false, "apps": [{"key": "calls", "name": "Созвон", "owner_name": "Созвон", "bundle_id": "com.example.calls", "title_regex": "", "exclude_title_regex": "^Созвон$", "min_width": 300, "min_height": 200, "layer": 0, "require_on_screen": false, "enabled": true, "configured": true}, {"key": "standup", "name": "Планёрка", "owner_name": "planerka", "bundle_id": "", "title_regex": "^Планёрка: ", "exclude_title_regex": "", "min_width": 300, "min_height": 200, "layer": -1, "require_on_screen": false, "enabled": false, "configured": false}], "paths.voices": "../voices/voices.json", "recordings_dir": "/p/recordings", "voices_path": "/p/voices/voices.json"}, "editable": ["output.delete_raw", "paths.recordings", "speakers.self_name", "watch.auto_process", "watch.auto_record"]}"#
         let c = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(json.utf8))
         #expect(c.string("speakers.self_name") == "Андрей" && c.bool("watch.auto_record") && !c.bool("output.delete_raw"))
-        #expect(c.int("app.min_width") == 300 && c.string("app.exclude_title_regex") == "^Созвон$")
+        #expect(c.apps.map(\.key) == ["calls", "standup"] && c.apps[0].enabledKey == "apps.calls.enabled")
+        #expect(c.apps[0] == MeetingApp(key: "calls", name: "Созвон", bundleID: "com.example.calls", excludeTitleRegex: "^Созвон$"))
+        #expect(c.apps[0].rule == "любое окно, кроме «^Созвон$», не мельче 300×200, слой 0")
+        #expect(!c.apps[1].enabled && !c.apps[1].configured && c.apps[1].rule == "заголовок подходит под «^Планёрка: », не мельче 300×200")
         #expect(c.string("recordings_dir") == "/p/recordings" && c.editable.contains("paths.recordings"))
     }
 
@@ -221,8 +224,28 @@ import Testing
         #expect(r.merged && r.samples == 2 && r.name == "Мария")
     }
 
+    @Test func meetingAppsFromOldOrBrokenSnapshot() throws {
+        // движок прежней версии не отдаёт apps — окно настроек открывается с пустым списком
+        let old = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(#"{"config": "/p", "values": {"app.bundle_id": "x"}, "editable": []}"#.utf8))
+        #expect(old.apps.isEmpty)
+        let odd = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(#"{"config": "/p", "values": {"apps": [{"name": "без ключа"}, {"key": "k"}, 5]}, "editable": []}"#.utf8))
+        #expect(odd.apps == [MeetingApp(key: "k", name: "k", minWidth: 0, minHeight: 0)])
+    }
+
+    @Test func sessionAppInMenuAndNotice() throws {
+        let list = try JSONDecoder().decode([SessionInfo].self, from: Data(#"[{"session": "2026-12-05_1000", "dir": "/r/a", "app": "Планёрка", "state": "done", "message": "12 реплик", "txt": "/t"}, {"session": "2026-12-04_0900", "dir": "/r/b", "app": null, "state": "recorded"}, {"session": "2026-12-03_0900", "dir": "/r/c", "state": "done", "txt": "/t"}]"#.utf8))
+        #expect(list.map(\.app) == ["Планёрка", nil, nil])
+        #expect(list.map(\.menuTitle) == ["05.12.2026 10:00, Планёрка — 12 реплик", "04.12.2026 09:00 — ждёт обработки", "03.12.2026 09:00 — стенограмма готова"])
+        let items = MenuModel.build(status: EngineStatus(state: .idle), engineStopped: nil, sessions: list)
+        #expect(items.first { $0.title == "Последние встречи" }?.children.first?.title == "05.12.2026 10:00, Планёрка — 12 реплик")
+        let started = try JSONDecoder().decode(EngineStatus.self, from: Data(#"{"state": "recording", "session": "2026-12-05_1000", "app": "Планёрка", "event": "recording_started", "data": {"session": "2026-12-05_1000", "manual": false, "app": "Планёрка"}}"#.utf8))
+        #expect(Notice.from(started)?.body == "Идёт встреча. Приложение: Планёрка.")
+        let plain = try JSONDecoder().decode(EngineStatus.self, from: Data(#"{"state": "recording", "event": "recording_started", "data": {"session": "s", "manual": true}}"#.utf8))
+        #expect(Notice.from(plain)?.body == "Записываю по вашей команде.")
+    }
+
     @Test func configGlossary() throws {
-        let json = #"{"config": "/p/config.toml", "values": {"asr.backend": "whisper_mlx", "asr.glossary": ["Mango", "Нью-Йорк", "8Wave"], "watch.auto_record": true, "app.min_width": 300}, "editable": ["asr.backend", "asr.glossary"], "limits": {"glossary_max_terms": 60, "glossary_max_term_len": 40, "glossary_max_chars": 600}}"#
+        let json = #"{"config": "/p/config.toml", "values": {"asr.backend": "whisper_mlx", "asr.glossary": ["Mango", "Нью-Йорк", "8Wave"], "watch.auto_record": true}, "editable": ["asr.backend", "asr.glossary"], "limits": {"glossary_max_terms": 60, "glossary_max_term_len": 40, "glossary_max_chars": 600}}"#
         let snap = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(json.utf8))
         #expect(snap.strings("asr.glossary") == ["Mango", "Нью-Йорк", "8Wave"] && snap.string("asr.backend") == "whisper_mlx")
         #expect(snap.strings("asr.backend").isEmpty && snap.strings("нет").isEmpty)

@@ -72,7 +72,7 @@ def test_pause_blocks_autostart_and_resume_starts(cfg):
     e.paused = False
     e.tick(2)
     assert e.w.recording
-    assert e.events[-1] == ("recording_started", {"session": "2026-12-04_1100", "manual": False})
+    assert e.events[-1] == ("recording_started", {"session": "2026-12-04_1100", "manual": False, "app": "Созвон"})
 
 
 def test_pause_does_not_stop_running_recording(cfg):
@@ -182,7 +182,7 @@ def test_commands_in_idle_are_harmless(cfg):
 
 def test_empty_titles_do_not_start_recording(cfg):
     """Без «Записи экрана» заголовки пустые: главное окно Созвона нельзя принять за окно встречи."""
-    cfg.app.exclude_title_regex = "^Созвон$"
+    cfg.apps[0].exclude_title_regex = "^Созвон$"
     e = Env(cfg)
     e.wins = [win(title=""), win(title="", w=3440, h=30)]
     e.tick(5)
@@ -195,7 +195,7 @@ def test_empty_titles_do_not_start_recording(cfg):
 
 
 def test_untitled_service_window_next_to_titled_ones_is_fine(cfg):
-    cfg.app.exclude_title_regex = "^Созвон$"
+    cfg.apps[0].exclude_title_regex = "^Созвон$"
     e = Env(cfg)
     e.wins = [win(title="Созвон"), win(title="", w=2289, h=1186)]   # так выглядит демонстрация экрана
     e.tick(2)
@@ -203,17 +203,17 @@ def test_untitled_service_window_next_to_titled_ones_is_fine(cfg):
 
 
 def test_no_meeting_app_configured_blocks_autostart(cfg):
-    """В репозитории [app] пустой: пока приложение для встреч не вписано, любое окно — не встреча."""
-    cfg.app.owner_name = ""
+    """В репозитории приложений нет: пока приложение для встреч не вписано, любое окно — не встреча."""
+    cfg.apps[0].owner_name = ""
     e = Env(cfg)
     e.wins = [win(), win(title="Что угодно", w=1200, h=800)]
     e.tick(5)
     assert not e.w.recording and not e.rec.started
     assert "config.local.toml" in e.w.problem and e.kinds().count("error") == 1
-    cfg.app.owner_name, cfg.app.bundle_id = "Созвон", ""
+    cfg.apps[0].owner_name, cfg.apps[0].bundle_id = "Созвон", ""
     e.tick(5)
     assert not e.w.recording and "config.local.toml" in e.w.problem
-    cfg.app.bundle_id = "ru.example.calls"
+    cfg.apps[0].bundle_id = "ru.example.calls"
     e.tick(5)
     assert e.w.recording and e.w.problem is None
 
@@ -433,7 +433,8 @@ CONFIG = '''# Конфиг
 recordings = "../recordings"          # сюда рекордер пишет сессии
 voices     = "../voices/voices.json"
 
-[app]
+[apps.calls]
+owner_name = "Созвон"
 bundle_id = "com.example.calls"
 
 [watch]
@@ -466,7 +467,8 @@ def test_config_set_keeps_comments_and_other_lines(tmp_path):
     v = snap["values"]
     assert v["speakers.self_name"] == 'Женя "Ж" #1' and v["output.delete_raw"] is True
     assert v["watch.auto_record"] is False and v["watch.auto_process"] is True
-    assert v["app.bundle_id"] == "com.example.calls" and "app.bundle_id" not in snap["editable"]
+    assert v["apps"][0]["bundle_id"] == "com.example.calls" and "apps.calls.bundle_id" not in snap["editable"]
+    assert "apps.calls.enabled" in snap["editable"] and v["apps"][0]["enabled"] is True
     assert v["recordings_dir"] == "/Users/x/Записи встреч"
 
 
@@ -474,9 +476,11 @@ def test_config_set_rejects_readonly_and_bad_values(tmp_path):
     p = tmp_path / "config.toml"
     p.write_text(CONFIG, encoding="utf-8")
     with pytest.raises(ConfigEditError):
-        set_value(p, "app.bundle_id", "evil")
+        set_value(p, "apps.calls.bundle_id", "evil")
     with pytest.raises(ConfigEditError):
-        parse_value("app.title_regex", ".*")
+        parse_value("apps.calls.title_regex", ".*")
+    with pytest.raises(ConfigEditError):
+        set_value(p, "apps.nosuch.enabled", False)          # такого приложения в настройках нет
     with pytest.raises(ConfigEditError):
         parse_value("output.delete_raw", "maybe")
     with pytest.raises(ConfigEditError):
@@ -528,7 +532,7 @@ def test_cli_control_list_config(cfg, capsys):
     assert json.loads(capsys.readouterr().out)[0]["session"] == "2026-12-04_1100"
     assert main(c + ["config", "set", "speakers.self_name", "Женя"]) == 0
     assert json.loads(capsys.readouterr().out)["values"]["speakers.self_name"] == "Женя"
-    assert main(c + ["config", "set", "app.bundle_id", "x"]) == 1
+    assert main(c + ["config", "set", "apps.calls.bundle_id", "x"]) == 1
     assert main(c + ["config", "get"]) == 0
 
 

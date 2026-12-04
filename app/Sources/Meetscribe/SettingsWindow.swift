@@ -20,6 +20,8 @@ final class SettingsModel: ObservableObject {
     @Published var recordings = ""
     @Published var selfName = ""
     @Published var autoRecord = true
+    /// Приложения для встреч и их выключатели «записывать встречи в…».
+    @Published var apps: [MeetingApp] = []
     @Published var autoProcess = true
     @Published var deleteRaw = false
     @Published var launchAtLogin = false
@@ -89,6 +91,13 @@ final class SettingsModel: ObservableObject {
 
     func set(_ key: String, _ value: String) {
         EngineCLI.async(config, ["config", "set", key, value]) { [weak self] out in self?.apply(out, changed: true) }
+    }
+
+    /// Выключатель «записывать встречи в этом приложении». Если движок откажет, apply вернёт прежнее положение.
+    func setApp(_ key: String, enabled: Bool) {
+        guard let i = apps.firstIndex(where: { $0.key == key }), apps[i].enabled != enabled else { return }
+        apps[i].enabled = enabled
+        set(apps[i].enabledKey, enabled ? "true" : "false")
     }
 
     // MARK: модель распознавания
@@ -304,6 +313,7 @@ final class SettingsModel: ObservableObject {
         recordings = snap.string("paths.recordings")
         selfName = snap.string("speakers.self_name")
         autoRecord = snap.bool("watch.auto_record")
+        apps = snap.apps
         autoProcess = snap.bool("watch.auto_process")
         deleteRaw = snap.bool("output.delete_raw")
         glossary = snap.strings("asr.glossary")
@@ -370,6 +380,22 @@ struct SettingsView: View {
             }
             Section("Запись") {
                 Toggle("Записывать встречи автоматически", isOn: toggle(\.autoRecord, "watch.auto_record"))
+                if model.apps.isEmpty {
+                    Text("Приложение для встреч не задано: впишите его в config.local.toml (образец — config.local.example.toml). Пока его нет, автозапись не начинается.")
+                        .font(.caption).foregroundStyle(.red)
+                } else {
+                    Text("Записывать встречи в:")
+                    ForEach(model.apps) { app in
+                        Toggle(app.configured ? app.name : "\(app.name) — не заданы имя в списке окон или bundle ID",
+                               isOn: Binding(get: { model.apps.first { $0.key == app.key }?.enabled ?? false },
+                                             set: { model.setApp(app.key, enabled: $0) }))
+                            .disabled(!app.configured)
+                            .padding(.leading, 16)
+                    }
+                    if !model.apps.contains(where: { $0.enabled && $0.configured }) {
+                        Text("Все приложения выключены — автозапись не начнётся.").font(.caption).foregroundStyle(.red)
+                    }
+                }
                 Toggle("Запускать Meetscribe при входе в систему",
                        isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
                 if let n = model.loginNote { Text(n).font(.caption).foregroundStyle(.secondary) }
@@ -414,12 +440,14 @@ struct SettingsView: View {
                 LabeledContent("Уведомления") { Text(model.notifyText).foregroundStyle(.secondary) }
                 Button("Проверить ещё раз") { model.refreshSystem() }
             }
-            Section("Окно встречи (только просмотр, меняется в config.toml)") {
-                if let s = model.snapshot {
-                    LabeledContent("Приложение") { Text("\(s.string("app.owner_name")) — \(s.string("app.bundle_id"))").textSelection(.enabled) }
-                    LabeledContent("Заголовок подходит") { Text(s.string("app.title_regex").isEmpty ? "любой" : s.string("app.title_regex")) }
-                    LabeledContent("Кроме заголовков") { Text(s.string("app.exclude_title_regex").isEmpty ? "—" : s.string("app.exclude_title_regex")) }
-                    LabeledContent("Размер не меньше") { Text("\(s.int("app.min_width"))×\(s.int("app.min_height")), слой \(s.int("app.layer"))") }
+            Section("Окна встреч (только просмотр, меняются в config.local.toml)") {
+                ForEach(model.apps) { app in
+                    LabeledContent(app.name) {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(app.bundleID.isEmpty ? "bundle ID не задан" : app.bundleID).textSelection(.enabled)
+                            Text(app.rule).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                    }
                 }
             }
             Section("Где что лежит") {

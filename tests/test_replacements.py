@@ -170,7 +170,7 @@ def test_dictionary_edit_on_real_config_goes_to_the_local_file(tmp_path):
     set_value(p, "asr.replacements", new_rules)
     new = load_config(p)
     assert new.asr.replacements == new_rules
-    assert replace(new.asr, replacements=[]) == replace(old.asr, replacements=[]) and new.app == old.app
+    assert replace(new.asr, replacements=[]) == replace(old.asr, replacements=[]) and new.apps == old.apps
     assert p.read_text(encoding="utf-8") == before                    # общий config.toml (он в git) не тронут
     assert ' to = "Papaya"' in (tmp_path / "config.local.toml").read_text(encoding="utf-8")
 
@@ -209,8 +209,8 @@ def test_pipeline_applies_dictionary_and_notes_it(cfg):
     assert meeting["notes"] == ["замены по словарю: 8Wave — 1 (эйт вейва); Pelican — 1 (пеликана); апельсин — 1 (апельсын)"]
     txt = (sd / f"{sd.name}.txt").read_text(encoding="utf-8")
     assert "от 8Wave ответ." in txt and "пеликан" not in txt
-    assert set(meeting) == {"version", "session", "started_at", "processed_at", "duration_s", "language", "asr",
-                            "notes", "speakers", "utterances"} and meeting["version"] == 1      # формат прежний
+    assert set(meeting) == {"version", "session", "app", "started_at", "processed_at", "duration_s", "language",
+                            "asr", "notes", "speakers", "utterances"} and meeting["version"] == 2      # версия 2 = версия 1 + поле app
     plain = Pipeline(cfg, asr=TermAsr(), diarizer=FakeDiar(), log=lambda s: None).process(sd, force=True)
     assert plain["utterances"][0]["text"] == "Спросим у пеликана." and plain["notes"] == []     # без словаря — как было
 
