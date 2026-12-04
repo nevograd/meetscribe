@@ -1,0 +1,320 @@
+"""Правка отдельных ключей config.toml с сохранением комментариев. Только стандартная библиотека
+(кроме tomli на Python 3.10).
+
+Настройки приложения пишут конфиг через `meetscribe config set`. Менять можно только ключи из EDITABLE,
+и каждое значение проверяется: bundle ID приложения встреч и правило окна подбираются вручную и проверяются на звонке,
+их приложение только показывает.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib  # type: ignore
+
+from . import replacements as repl
+from .config import local_config_path
+from .util import nfc, write_text_atomic
+
+# Whisper берёт из подсказки только последние ~224 токена: длинный список терминов молча обрезается с начала.
+GLOSSARY_MAX_TERMS = 60
+GLOSSARY_MAX_TERM_LEN = 40
+GLOSSARY_MAX_CHARS = 600
+ASR_BACKENDS = ("whisper_mlx", "parakeet", "gigaam")        # те же, что в modelstore.MODELS (сверяет тест)
+
+
+class ConfigEditError(Exception):
+    pass
+
+
+def _check_text(dotted: str, value) -> str:
+    if not isinstance(value, str):
+        raise ConfigEditError(f"{dotted}: ожидается строка")
+    value = nfc(value.strip())                              # из приложения «й» и «ё» приходят разложенными
+    if not value:
+        raise ConfigEditError(f"{dotted}: пустое значение")
+    if any(ord(c) < 32 for c in value):
+        raise ConfigEditError(f"{dotted}: в значении есть управляющие символы")
+    return value
+
+
+def _check_bool(dotted: str, value) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigEditError(f"{dotted}: ожидается true или false")
+    return value
+
+
+RAW_KEEP_MAX_DAYS = 3650
+
+
+def _check_days(dotted: str, value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigEditError(f"{dotted}: ожидается целое число дней")
+    if not 0 <= value <= RAW_KEEP_MAX_DAYS:
+        raise ConfigEditError(f"{dotted}: от 0 (хранить всегда) до {RAW_KEEP_MAX_DAYS} дней")
+    return value
+
+
+def _check_backend(dotted: str, value) -> str:
+    value = _check_text(dotted, value)
+    if value not in ASR_BACKENDS:
+        raise ConfigEditError(f"{dotted}: неизвестная модель {value!r}. Можно: {', '.join(ASR_BACKENDS)}")
+    return value
+
+
+def _check_glossary(dotted: str, value) -> list[str]:
+    if not isinstance(value, list):
+        raise ConfigEditError(f"{dotted}: ожидается список терминов")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise ConfigEditError(f"{dotted}: термин должен быть строкой, а не {type(item).__name__}")
+        term = nfc(" ".join(item.split()))                  # лишние пробелы и переводы строк — в один пробел
+        if not term:
+            continue
+        if any(ord(c) < 32 for c in term):
+            raise ConfigEditError(f"{dotted}: в термине {term!r} есть управляющие символы")
+        if len(term) > GLOSSARY_MAX_TERM_LEN:
+            raise ConfigEditError(f"{dotted}: термин «{term[:20]}…» длиннее {GLOSSARY_MAX_TERM_LEN} знаков — "
+                                  "это список слов, а не фраз")
+        if term.casefold() in seen:                         # «melon» и «Melon» — один термин, оставляем первый
+            continue
+        seen.add(term.casefold())
+        out.append(term)
+    if len(out) > GLOSSARY_MAX_TERMS:
+        raise ConfigEditError(f"{dotted}: терминов {len(out)}, а можно не больше {GLOSSARY_MAX_TERMS}")
+    if sum(len(t) + 2 for t in out) > GLOSSARY_MAX_CHARS:
+        raise ConfigEditError(f"{dotted}: список длиннее {GLOSSARY_MAX_CHARS} знаков — Whisper его обрежет, "
+                              "уберите редкие термины")
+    return out
+
+
+def _check_replacements(dotted: str, value) -> list[dict]:
+    try:
+        return repl.normalize(value)
+    except repl.ReplacementError as e:
+        raise ConfigEditError(f"{dotted}: {e}") from e
+
+
+# ключ -> (тип для разбора текста из командной строки, проверка значения)
+EDITABLE: dict[str, tuple[type, object]] = {
+    "paths.recordings": (str, _check_text),
+    "speakers.self_name": (str, _check_text),
+    "watch.auto_record": (bool, _check_bool),
+    "watch.auto_process": (bool, _check_bool),
+    "output.delete_raw": (bool, _check_bool),
+    "output.raw_keep_days": (int, _check_days),
+    "asr.backend": (str, _check_backend),
+    "asr.glossary": (list, _check_glossary),
+    "asr.replacements": (list, _check_replacements),
+}
+# Термины и словарь замен у каждого свои, self_name — имя владельца: их место в личном файле
+# config.local.toml, которого нет в git. Запись этих ключей всегда идёт туда, даже если в config.toml
+# осталось старое значение.
+LOCAL_KEYS = frozenset({"asr.glossary", "asr.replacements", "speakers.self_name"})
+LOCAL_HEADER = ("# Личные настройки этого Mac: перекрывают config.toml по ключам. В git не попадают (.gitignore).\n"
+                "# Термины и словарь замен правятся в настройках приложения, раздел «Термины». Образец — config.local.example.toml.\n")
+_JSON_EXAMPLE = {"asr.replacements": '[{"to": "8Wave", "from": ["эйт-вейв", "эйтвэйв"]}]'}
+READONLY = ("app.owner_name", "app.bundle_id", "app.title_regex", "app.exclude_title_regex",
+            "app.min_width", "app.min_height", "app.layer", "app.require_on_screen", "paths.voices")
+
+_VALUE = r'"(?:[^"\\]|\\.)*"|\'[^\']*\'|[^#\n]*?'
+_WRAP = 96
+
+
+def validate(dotted: str, value):
+    """Проверяет и приводит значение ключа; ConfigEditError, если ключ менять нельзя или значение не годится."""
+    if dotted not in EDITABLE:
+        raise ConfigEditError(f"ключ {dotted} менять нельзя. Можно: {', '.join(sorted(EDITABLE))}")
+    return EDITABLE[dotted][1](dotted, value)
+
+
+def parse_value(dotted: str, text: str):
+    """Значение из текста командной строки: true/false, строка или JSON-массив строк (для списков)."""
+    if dotted not in EDITABLE:
+        raise ConfigEditError(f"ключ {dotted} менять нельзя. Можно: {', '.join(sorted(EDITABLE))}")
+    kind = EDITABLE[dotted][0]
+    if kind is bool:
+        low = text.strip().lower()
+        if low in ("true", "1", "yes", "on", "да"):
+            return True
+        if low in ("false", "0", "no", "off", "нет"):
+            return False
+        raise ConfigEditError(f"{dotted}: нужно true или false, а не {text!r}")
+    if kind is int:
+        try:
+            return validate(dotted, int(text.strip()))
+        except ValueError as e:
+            raise ConfigEditError(f"{dotted}: нужно целое число, а не {text!r}") from e
+    if kind is list:
+        try:
+            value = json.loads(text)
+        except ValueError as e:
+            example = _JSON_EXAMPLE.get(dotted, '["Melon", "UFO"]')
+            raise ConfigEditError(f"{dotted}: нужен JSON-массив, например {example} ({e})") from e
+        return validate(dotted, value)
+    return validate(dotted, text)
+
+
+def _fmt_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)   # базовая строка TOML экранируется так же, как JSON
+
+
+def _fmt_inline(value) -> str:
+    if isinstance(value, list):
+        return "[" + ", ".join(_fmt_str(v) for v in value) + "]"
+    return _fmt_str(str(value))
+
+
+def _fmt(value, indent: str = "") -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, list) and value and all(isinstance(v, dict) for v in value):
+        # список замен: по строке на замену; встроенная таблица TOML обязана уместиться в одну строку
+        rows = ["{ " + ", ".join(f"{k} = {_fmt_inline(v[k])}" for k in v) + " }" for v in value]
+        return "[\n" + "".join(f"    {row},\n" for row in rows) + "]"
+    if isinstance(value, list):
+        items = [_fmt_str(v) for v in value]
+        one = "[" + ", ".join(items) + "]"
+        if len(indent) + len(one) <= _WRAP:
+            return one
+        lines, cur = [], "["
+        for i, item in enumerate(items):
+            piece = item + ("," if i < len(items) - 1 else "]")
+            if len(cur) > 1 and len(indent) + len(cur) + 1 + len(piece) > _WRAP:
+                lines.append(cur)
+                cur = " " + piece
+            else:
+                cur += ("" if cur == "[" else " ") + piece
+        lines.append(cur)
+        return ("\n" + indent).join(lines)
+    return _fmt_str(str(value))
+
+
+def _array_end(lines: list[str], i: int, col: int) -> tuple[int, int]:
+    """Где кончается массив, открытый в lines[i][col] == '[': (номер строки, позиция сразу за ']')."""
+    depth, quote = 0, ""
+    while i < len(lines):
+        line = lines[i]
+        while col < len(line):
+            c = line[col]
+            if quote:
+                if quote == '"' and c == "\\":
+                    col += 1
+                elif c == quote:
+                    quote = ""
+            elif c in "\"'":
+                quote = c
+            elif c == "#":
+                break                                   # комментарий до конца строки
+            elif c == "[":
+                depth += 1
+            elif c == "]":
+                depth -= 1
+                if depth == 0:
+                    return i, col + 1
+            col += 1
+        i, col, quote = i + 1, 0, ""                    # строки TOML в кавычках на новую строку не переходят
+    raise ConfigEditError("в config.toml не закрыт массив — правьте файл вручную")
+
+
+def _defined_in(path: Path, dotted: str) -> bool:
+    if not path.exists():
+        return False
+    section, key = dotted.split(".", 1)
+    try:
+        return key in tomllib.loads(path.read_text(encoding="utf-8")).get(section, {})
+    except (tomllib.TOMLDecodeError, AttributeError) as e:
+        raise ConfigEditError(f"{path.name} не читается: {e}") from e
+
+
+def target_file(path: Path, dotted: str) -> Path:
+    """В какой файл писать ключ: личные списки и всё, что уже перекрыто в config.local.toml, — туда."""
+    local = local_config_path(path)
+    return local if dotted in LOCAL_KEYS or _defined_in(local, dotted) else Path(path)
+
+
+def set_value(path: Path, dotted: str, value) -> None:
+    """Меняет section.key настроек. path — основной config.toml; личные ключи уходят в config.local.toml."""
+    validate(dotted, value)
+    target = target_file(path, dotted)
+    if target != Path(path) and not target.exists():
+        write_text_atomic(target, LOCAL_HEADER)
+    set_in_file(target, dotted, value)
+
+
+def set_in_file(path: Path, dotted: str, value) -> None:
+    """Меняет section.key именно в этом файле; комментарии и остальные строки остаются как были."""
+    value = validate(dotted, value)
+    section, key = dotted.split(".", 1)
+    path = Path(path)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True) if path.exists() else []
+    start_re = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*)")
+    scalar_re = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*)({_VALUE})(\s*(?:#.*)?)$")
+    current, header_at, done = None, None, False
+    for i, line in enumerate(lines):
+        m = re.match(r"^\s*\[([^\[\]]+)\]", line)
+        if m:
+            current = m.group(1).strip()
+            if current == section and header_at is None:
+                header_at = i
+            continue
+        if current != section:
+            continue
+        m = start_re.match(line)
+        if not m:
+            continue
+        prefix = m.group(1)
+        eol = "\n" if line.endswith("\n") else ""
+        if line[m.end():].startswith("["):              # старое значение — массив, возможно на несколько строк
+            j, end = _array_end(lines, i, m.end())
+            tail = lines[j][end:].rstrip("\n")
+            lines[i:j + 1] = [f"{prefix}{_fmt(value, ' ' * len(prefix))}{tail}" + ("\n" if lines[j].endswith("\n") else "")]
+        else:
+            sm = scalar_re.match(line.rstrip("\n"))
+            if not sm:
+                continue
+            lines[i] = f"{prefix}{_fmt(value, ' ' * len(prefix))}{sm.group(3)}{eol}"
+        done = True
+        break
+    if not done:
+        new = f"{key} = {_fmt(value, ' ' * (len(key) + 3))}\n"
+        if header_at is None:
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            lines += ["\n", f"[{section}]\n", new]
+        else:
+            lines.insert(header_at + 1, new)
+    text = "".join(lines)
+    try:
+        got = tomllib.loads(text).get(section, {}).get(key)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigEditError(f"после правки {path.name} не читается: {e}") from e
+    if got != value:
+        raise ConfigEditError(f"не удалось записать {dotted}: в файле {got!r}")
+    write_text_atomic(path, text)
+
+
+def snapshot(path: Path) -> dict:
+    """Значения, которые показывает окно настроек: {"values": {...}, "editable": [...]}."""
+    from .config import load_config
+
+    cfg = load_config(path)
+    values = {}
+    for dotted in list(EDITABLE) + list(READONLY):
+        section, key = dotted.split(".", 1)
+        values[dotted] = getattr(getattr(cfg, section), key)
+    values["recordings_dir"] = str(cfg.recordings_dir)
+    values["voices_path"] = str(cfg.voices_path)
+    return {"config": str(Path(path).resolve()), "local_config": str(local_config_path(Path(path).resolve())),
+            "values": values, "editable": sorted(EDITABLE),
+            "limits": {"glossary_max_terms": GLOSSARY_MAX_TERMS, "glossary_max_term_len": GLOSSARY_MAX_TERM_LEN,
+                       "glossary_max_chars": GLOSSARY_MAX_CHARS, "replacements_max_rules": repl.MAX_RULES,
+                       "replacements_max_variants": repl.MAX_VARIANTS, "replacements_max_len": repl.MAX_LEN}}

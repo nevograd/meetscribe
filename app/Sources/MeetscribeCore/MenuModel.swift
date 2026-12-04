@@ -1,0 +1,136 @@
+import Foundation
+
+public enum PauseKind: String, Equatable, Sendable {
+    case hour, endOfDay, forever
+}
+
+/// Что делает пункт меню. Само действие выполняет приложение (AppController.perform).
+public enum MenuAction: Equatable, Sendable {
+    case none
+    case recordNow, stopRecording
+    case pause(PauseKind), resume
+    case who(session: String)
+    case open(path: String)
+    case reveal(path: String)
+    case openRecordings, settings, log, restartEngine
+    case grantScreenRecording, grantMicrophone
+    case quit
+}
+
+public struct MenuEntry: Equatable, Sendable {
+    public var title: String
+    public var action: MenuAction
+    public var enabled: Bool
+    public var children: [MenuEntry]
+    public var isSeparator: Bool
+
+    public init(_ title: String, _ action: MenuAction = .none, enabled: Bool = true, children: [MenuEntry] = []) {
+        self.title = title
+        self.action = action
+        self.enabled = enabled && (action != .none || !children.isEmpty)
+        self.children = children
+        self.isSeparator = false
+    }
+
+    public static let separator: MenuEntry = {
+        var e = MenuEntry("")
+        e.isSeparator = true
+        return e
+    }()
+
+    /// Текстовый вид — для проверки меню без экрана (`Meetscribe --dump-menu`) и для тестов.
+    public func dump(indent: String = "") -> [String] {
+        if isSeparator { return [indent + "────"] }
+        let mark = enabled ? "" : "  (неактивен)"
+        return [indent + title + mark] + children.flatMap { $0.dump(indent: indent + "    ") }
+    }
+}
+
+public struct Permissions: Equatable, Sendable {
+    public var screenRecording: Bool
+    public var microphone: Bool
+
+    public init(screenRecording: Bool = true, microphone: Bool = true) {
+        self.screenRecording = screenRecording
+        self.microphone = microphone
+    }
+}
+
+public enum MenuModel {
+    public static let recentLimit = 5
+
+    /// - Parameters:
+    ///   - status: последнее состояние движка; nil — движок ещё ничего не сообщил.
+    ///   - engineStopped: причина, если оболочка перестала перезапускать движок.
+    public static func build(status: EngineStatus?, engineStopped: String?, sessions: [SessionInfo],
+                             permissions: Permissions = Permissions(), now: Date = Date(),
+                             timeZone: TimeZone = .current) -> [MenuEntry] {
+        var items: [MenuEntry] = []
+        let recording = status?.state == .recording
+
+        if let engineStopped {
+            items.append(MenuEntry("Движок остановлен: \(engineStopped)"))
+            items.append(MenuEntry("Перезапустить движок", .restartEngine))
+        } else if let status {
+            items.append(MenuEntry(StatusPresenter.line(status, now: now, timeZone: timeZone)))
+            if recording, let session = status.session { items.append(MenuEntry("Сессия \(session)")) }
+        } else {
+            items.append(MenuEntry("Запускаю движок…"))
+        }
+        if !permissions.screenRecording {
+            items.append(MenuEntry("⚠ Нет разрешения «Запись экрана» — открыть настройки…", .grantScreenRecording))
+        }
+        if !permissions.microphone {
+            items.append(MenuEntry("⚠ Нет разрешения «Микрофон» — открыть настройки…", .grantMicrophone))
+        }
+        items.append(.separator)
+
+        let live = engineStopped == nil && status != nil
+        if recording {
+            items.append(MenuEntry("Остановить запись", .stopRecording, enabled: live))
+        } else {
+            items.append(MenuEntry("Записать сейчас", .recordNow, enabled: live))
+        }
+        if status?.autoRecord == false {
+            items.append(MenuEntry("Автозапись выключена в настройках"))
+        } else if status?.pausedUntil != nil {
+            items.append(MenuEntry("Возобновить автозапись", .resume, enabled: live))
+        } else {
+            items.append(MenuEntry("Пауза автозаписи", enabled: live, children: [
+                MenuEntry("На 1 час", .pause(.hour)),
+                MenuEntry("До конца дня", .pause(.endOfDay)),
+                MenuEntry("Выключить (пока не включу сам)", .pause(.forever)),
+            ]))
+        }
+        items.append(.separator)
+
+        let recent = Array(sessions.prefix(recentLimit))
+        if recent.isEmpty {
+            items.append(MenuEntry("Последние встречи: пока нет"))
+        } else {
+            items.append(MenuEntry("Последние встречи", children: recent.map(sessionEntry)))
+        }
+        if let s = sessions.first(where: { ($0.unknownSpeakers ?? 0) > 0 && $0.txt != nil }) {
+            items.append(MenuEntry("Кто это?… (\(SessionInfo.prettyName(s.session)), не названо: \(s.unknownSpeakers ?? 0))",
+                                   .who(session: s.session)))
+        } else {
+            items.append(MenuEntry("Кто это?… (все названы)"))
+        }
+        items.append(MenuEntry("Открыть папку записей", .openRecordings))
+        items.append(.separator)
+        items.append(MenuEntry("Настройки…", .settings))
+        items.append(MenuEntry("Журнал", .log))
+        items.append(.separator)
+        items.append(MenuEntry(recording ? "Выход (запись будет остановлена и сохранена)" : "Выход", .quit))
+        return items
+    }
+
+    static func sessionEntry(_ s: SessionInfo) -> MenuEntry {
+        var children: [MenuEntry] = []
+        if let txt = s.txt { children.append(MenuEntry("Открыть стенограмму", .open(path: txt))) }
+        if let mp3 = s.mp3 { children.append(MenuEntry("Открыть запись (mp3)", .open(path: mp3))) }
+        children.append(MenuEntry("Показать в Finder", .reveal(path: s.dir)))
+        if s.hasUnnamed { children.append(MenuEntry("Кто это?…", .who(session: s.session))) }
+        return MenuEntry("\(SessionInfo.prettyName(s.session)) — \(s.summary)", children: children)
+    }
+}

@@ -1,0 +1,488 @@
+"""Командная строка: meetscribe <команда>."""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from .config import Config, load_config
+
+
+def _session_dir(cfg: Config, token: str) -> Path:
+    p = Path(token).expanduser()
+    if p.is_dir():
+        return p.resolve()
+    cand = cfg.recordings_dir / token
+    if cand.is_dir():
+        return cand
+    raise SystemExit(f"сессия не найдена: {token} (искал и в {cfg.recordings_dir})")
+
+
+def cmd_doctor(cfg: Config, args) -> int:
+    ok = True
+
+    def line(good: bool, what: str, hint: str = "", optional: bool = False):
+        nonlocal ok
+        if not optional:
+            ok &= good
+        tag = "OK" if good else ("--" if optional else "НЕТ")
+        print(f"[{tag}] {what}" + (f" — {hint}" if not good and hint else ""))
+
+    line(shutil.which("ffmpeg") is not None, "ffmpeg", "brew install ffmpeg")
+    line(shutil.which(cfg.recorder.binary) is not None, cfg.recorder.binary, "brew install pmoust/audiorec/audiorec")
+    line(bool(cfg.app.owner_name), "[app] owner_name задан", "имя приложения для встреч — в config.local.toml (см. meetscribe windows)")
+    line(bool(cfg.app.bundle_id), "[app] bundle_id задан", "в config.local.toml; узнать: osascript -e 'id of app \"<имя приложения>\"'")
+    # Пакет выбранной модели распознавания обязателен, остальных — нет (их можно выбрать в настройках позже).
+    asr_mods = {"whisper_mlx": ("mlx_whisper", "whisper"), "parakeet": ("parakeet_mlx", "parakeet"),
+                "gigaam": ("onnx_asr", "gigaam")}
+    for mod, extra, optional in [("Quartz", "mac", False), ("pyannote.audio", "diar", False), ("soundfile", "diar", False)] + \
+            [(m, e if b == cfg.asr.backend else f"{e} (необязательно: модель {b} не выбрана)", b != cfg.asr.backend)
+             for b, (m, e) in asr_mods.items()]:
+        try:
+            found = importlib.util.find_spec(mod.split(".")[0]) is not None
+        except (ImportError, ValueError):
+            found = False
+        line(found, f"python-модуль {mod}", f"uv sync --extra {extra}", optional)
+    from . import modelstore
+    try:
+        spec = modelstore.get_spec(cfg.asr.backend)
+        line(modelstore.is_downloaded(spec), f"модель распознавания {spec.title} скачана",
+             f"meetscribe models download {spec.id} (или скачается сама при первой обработке)", optional=True)
+    except modelstore.ModelError as e:
+        line(False, f"[asr] backend = {cfg.asr.backend!r}", str(e))
+    from .diarize import hf_token
+    line(hf_token() is not None, "токен Hugging Face", "hf auth login (и принять условия модели pyannote)")
+    try:
+        import torch  # type: ignore
+        line(torch.backends.mps.is_available(), "torch + MPS")
+    except ImportError:
+        line(False, "torch", "uv sync --extra diar")
+    print(f"записи: {cfg.recordings_dir}\nголоса: {cfg.voices_path}")
+    return 0 if ok else 1
+
+
+def cmd_windows(cfg: Config, args) -> int:
+    from .windows import list_windows, window_matches
+    wins = list_windows()
+    if wins and not any(w.title for w in wins):
+        print("ВНИМАНИЕ: у всех окон пустой заголовок — выдайте этому терминалу «Запись экрана» "
+              "(Системные настройки → Конфиденциальность и безопасность).", file=sys.stderr)
+    for w in wins:
+        if args.owner and args.owner.lower() not in w.owner.lower():
+            continue
+        mark = "  <== подходит под правило" if window_matches(w, cfg.app) else ""
+        print(json.dumps(w.to_dict(), ensure_ascii=False) + mark)
+    return 0
+
+
+def cmd_calibrate(cfg: Config, args) -> int:
+    from .windows import diff_windows, list_windows
+    owner = args.owner or cfg.app.owner_name
+    input("1/2 Выйдите из встречи (главное окно можно оставить), нажмите Enter... ")
+    before = list_windows()
+    input("2/2 Войдите во встречу (дождитесь, пока окно звонка откроется), нажмите Enter... ")
+    after = list_windows()
+    new = diff_windows(before, after, owner)
+    print("\nОкна, появившиеся во встрече:" if new else "\nНовых окон нет — возможно, звонок идёт в том же окне; смотрите смену заголовка ниже.")
+    for w in new:
+        print(" ", json.dumps(w.to_dict(), ensure_ascii=False))
+    print("\nВсе окна приложения встреч сейчас:")
+    for w in after:
+        if owner.lower() in w.owner.lower():
+            print(" ", json.dumps(w.to_dict(), ensure_ascii=False))
+    print("\nНа основе этого задайте в config.local.toml [app] title_regex / exclude_title_regex / min_width / min_height / layer.")
+    return 0
+
+
+def cmd_watch(cfg: Config, args) -> int:
+    from .daemon import run
+    return run(cfg, status_json=args.status_json)
+
+
+def cmd_control(cfg: Config, args) -> int:
+    """Команды работающему демону (их же шлёт приложение): файлы в recordings/.control/."""
+    from datetime import datetime, timedelta
+
+    from .control import Control, end_of_day
+    ctl = Control(cfg.recordings_dir)
+    if args.action in ("record-now", "stop", "discard"):
+        print(ctl.send(args.action, args.session or None))
+    elif args.action == "resume":
+        ctl.resume()
+        print("пауза снята")
+    elif args.action == "pause":
+        if args.minutes:
+            until = datetime.now().astimezone() + timedelta(minutes=args.minutes)
+        elif args.until_eod:
+            until = end_of_day()
+        else:
+            until = None
+        print("пауза автозаписи:", ctl.pause(until))
+    elif args.action == "status":
+        from .daemon import STATE_FILE
+        from .util import read_json
+        print(json.dumps({"daemon": read_json(cfg.recordings_dir / STATE_FILE, None),
+                          "paused_until": ctl.paused_until()}, ensure_ascii=False))
+    return 0
+
+
+def cmd_clips(cfg: Config, args) -> int:
+    from .clips import ClipError, make_clips
+    try:
+        res = make_clips(_session_dir(cfg, args.session), args.speaker, args.n)
+    except ClipError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_who(cfg: Config, args) -> int:
+    from .who import WhoError, who
+    try:
+        res = who(_session_dir(cfg, args.session), cfg.voices_path, cfg.speakers.min_person_speech_s, args.clips)
+    except WhoError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_config(cfg: Config, args) -> int:
+    from .config import default_config_path
+    from .config_edit import ConfigEditError, parse_value, set_value, snapshot
+    path = Path(args.config).expanduser() if args.config else default_config_path()
+    if args.action == "get":
+        print(json.dumps(snapshot(path), ensure_ascii=False))
+        return 0
+    if not args.key or args.value is None:
+        print("нужно: meetscribe config set <секция.ключ> <значение>", file=sys.stderr)
+        return 2
+    try:
+        set_value(path, args.key, parse_value(args.key, args.value))
+    except ConfigEditError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(snapshot(path), ensure_ascii=False))
+    return 0
+
+
+def cmd_process(cfg: Config, args) -> int:
+    from .pipeline import Pipeline
+    Pipeline(cfg).process(_session_dir(cfg, args.session), force=args.force)
+    return 0
+
+
+def cmd_request(cfg: Config, args) -> int:
+    from .status import request_transcription
+    print(request_transcription(_session_dir(cfg, args.session)))
+    return 0
+
+
+def cmd_pending(cfg: Config, args) -> int:
+    from .status import pending_sessions
+    for d in pending_sessions(cfg.recordings_dir, cfg.watch.auto_process, settle_s=0):
+        print(d.name)
+    return 0
+
+
+def cmd_list(cfg: Config, args) -> int:
+    from .status import read_status, sessions
+    root = cfg.recordings_dir
+    if args.json:
+        print(json.dumps(sessions(root, args.limit or None), ensure_ascii=False))
+        return 0
+    for d in sorted(root.iterdir()) if root.is_dir() else []:
+        if d.is_dir() and not d.name.startswith((".", "_")):
+            st = read_status(d)
+            print(f"{d.name}\t{st.get('state', '-')}\t{st.get('message', '')}")
+    return 0
+
+
+def cmd_name(cfg: Config, args) -> int:
+    from .naming import NamingError, name_speaker
+    try:
+        res = name_speaker(_session_dir(cfg, args.session), args.speaker, args.name, cfg.voices_path,
+                           cfg.speakers.min_enroll_speech_s, cfg.speakers.max_samples_per_person,
+                           cfg.speakers.min_person_speech_s)
+    except NamingError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_models(cfg: Config, args) -> int:
+    """Модели распознавания: список с состоянием и скачивание (для окна настроек приложения)."""
+    from .modelstore import ModelError, download, get_spec, list_models
+    if args.action == "list":
+        models = list_models(cfg.asr.backend, cfg.models_state_path)
+        if args.json:
+            print(json.dumps({"selected": cfg.asr.backend, "models": models}, ensure_ascii=False))
+            return 0
+        for m in models:
+            size = f"{m['size_bytes'] / 1e6:.0f} МБ" if m["downloaded"] else f"не скачана, ≈ {m['expected_bytes'] / 1e6:.0f} МБ"
+            flags = [x for x, on in (("выбрана", m["selected"]), ("проверена", m["verified"]),
+                                     ("нет пакета: " + m["install_hint"], not m["installed"])) if on]
+            print(f"{m['id']:<12} {m['title']:<32} {size:<26} {', '.join(flags)}")
+        return 0
+    if not args.model:
+        print("нужно: meetscribe models download <модель>", file=sys.stderr)
+        return 2
+
+    def emit(obj: dict) -> None:
+        print(json.dumps({"model": args.model, **obj}, ensure_ascii=False), flush=True)
+
+    last = {"t": 0.0, "done": -1}
+
+    def progress(done: int, total: int) -> None:
+        import time
+        now = time.monotonic()
+        if done == last["done"] or (now - last["t"] < 0.4 and done < total):
+            return
+        last.update(t=now, done=done)
+        if args.progress_json:
+            emit({"phase": "download", "done": done, "total": total})
+        else:
+            print(f"\r{args.model}: {done / 1e6:.0f} / {total / 1e6:.0f} МБ", end="", file=sys.stderr, flush=True)
+
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+
+    import signal
+    signal.signal(signal.SIGTERM, interrupted)       # «Отмена» в приложении: убрать недокачанное и выйти
+    try:
+        size = download(get_spec(args.model), progress)
+    except ModelError as e:
+        if args.progress_json:
+            emit({"phase": "error", "message": str(e)})
+        print(f"\nошибка: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        if args.progress_json:
+            emit({"phase": "cancelled"})
+        print("\nскачивание прервано, недокачанные файлы убраны", file=sys.stderr)
+        return 130
+    if args.progress_json:
+        emit({"phase": "done", "done": size, "total": size})
+    else:
+        print(f"\n{args.model}: скачана, {size / 1e6:.0f} МБ", file=sys.stderr)
+    return 0
+
+
+def cmd_cleanup(cfg: Config, args) -> int:
+    """Сырые дорожки, срок хранения которых вышел. Без --delete только показывает."""
+    from . import retention
+    days = cfg.output.raw_keep_days if args.days is None else args.days
+    if days <= 0:
+        print("срок хранения не задан ([output] raw_keep_days = 0): сырые дорожки не удаляются")
+        return 0
+    items = retention.sweep(cfg.recordings_dir, days) if args.delete else retention.candidates(cfg.recordings_dir, days)
+    if args.json:
+        print(json.dumps({"keep_days": days, "deleted": bool(args.delete), "sessions": [
+            {"session": i["session"], "files": [f.name for f in i["files"]], "bytes": i["bytes"],
+             "processed_at": i["processed_at"], "age_days": i["age_days"]} for i in items]}, ensure_ascii=False))
+        return 0
+    if not args.delete:
+        for i in items:
+            print(f"{i['session']}  {', '.join(f.name for f in i['files'])}  {i['bytes'] / 1e6:.0f} МБ  "
+                  f"обработана {i['age_days']} дн. назад")
+    total = sum(i["bytes"] for i in items) / 1e6
+    print((f"удалено: {len(items)} сессий, {total:.0f} МБ" if args.delete else
+           f"пора удалить (старше {days} дн.): {len(items)} сессий, {total:.0f} МБ. Удалить сейчас: meetscribe cleanup --delete"))
+    return 0
+
+
+def cmd_compare(cfg: Config, args) -> int:
+    """Прогнать модели распознавания по одной записи; тексты — в <сессия>/compare/."""
+    from . import compare
+    from .modelstore import ModelError
+    sd = _session_dir(cfg, args.session)
+    ids = [m for m in (args.models or "").split(",") if m] or None
+    try:
+        res = compare.run(cfg, sd, ids, log=lambda m: print(m, file=sys.stderr, flush=True))
+    except ModelError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(f"тексты: {res['dir']}")
+        for mid, r in res["models"].items():
+            if r.get("ok"):
+                print(f"{mid:<12} прошла     {r['words_total']:>5} слов  {r['utterances']:>4} реплик  "
+                      f"распознавание {r['asr_s']} с ({r['speed_x']}x)  {Path(r['txt']).name}")
+            else:
+                print(f"{mid:<12} НЕ прошла  {r.get('error')}")
+    wanted = ids or list(res["models"])
+    return 0 if all(res["models"].get(m, {}).get("ok") for m in wanted) else 1
+
+
+def cmd_render(cfg: Config, args) -> int:
+    from .naming import NamingError, redraw
+    try:
+        print(json.dumps(redraw(_session_dir(cfg, args.session), None, cfg.speakers.min_person_speech_s),
+                         ensure_ascii=False))
+    except NamingError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_voices(cfg: Config, args) -> int:
+    from .voices import VoiceDB
+    from .voices import NameConflict
+    db = VoiceDB.load(cfg.voices_path)
+    if args.action == "list":
+        if args.json:
+            print(json.dumps({"path": str(cfg.voices_path), "people": db.summary()}, ensure_ascii=False))
+            return 0
+        for n in db.names():
+            print(f"{n}\tобразцов: {len(db.people[n]['samples'])}")
+    elif args.action == "rename":
+        if not args.name or not args.new_name:
+            print("нужно: meetscribe voices rename <имя> <новое имя> [--merge]", file=sys.stderr)
+            return 2
+        existing = db.find(args.new_name)
+        merging = existing is not None and existing != db.key(args.name)
+        if merging and args.merge:
+            db.backup()                         # объединение необратимо — прежняя база остаётся в voices.json.bak
+        try:
+            n = db.rename(args.name, args.new_name, args.merge, cfg.speakers.max_samples_per_person)
+        except KeyError:
+            print("такого имени нет", file=sys.stderr)
+            return 1
+        except NameConflict as e:
+            print(f"«{e.args[0]}» уже есть в базе. Чтобы объединить образцы, добавьте --merge", file=sys.stderr)
+            return 3
+        except ValueError as e:
+            print(f"ошибка: {e}", file=sys.stderr)
+            return 1
+        db.save()
+        print(json.dumps({"name": db.find(args.new_name) or args.new_name.strip(), "samples": n, "merged": merging},
+                         ensure_ascii=False))
+    elif args.action == "remove":
+        if not args.name:
+            print("укажите имя", file=sys.stderr)
+            return 2
+        if db.key(args.name) is not None:
+            db.backup()                         # образцы голоса заново не собрать — прежняя база остаётся в .bak
+        if db.remove(args.name):
+            db.save()
+            print(f"удалён: {args.name}")
+        else:
+            print("такого имени нет", file=sys.stderr)
+            return 1
+    return 0
+
+
+def cmd_bakeoff(cfg: Config, args) -> int:
+    from . import bakeoff
+    res = bakeoff.run(cfg, Path(args.audio), Path(args.ref), args.backends.split(","),
+                      [t for t in (args.terms or "").split(",") if t], Path(args.out))
+    for r in res:
+        print(json.dumps(r, ensure_ascii=False))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="meetscribe", description=__doc__)
+    ap.add_argument("--config", help="путь к config.toml")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor", help="проверить окружение").set_defaults(fn=cmd_doctor)
+    p = sub.add_parser("windows", help="показать окна (для подбора правила)")
+    p.add_argument("--owner", default="")
+    p.set_defaults(fn=cmd_windows)
+    p = sub.add_parser("calibrate", help="подобрать правило окна встречи")
+    p.add_argument("--owner", default="")
+    p.set_defaults(fn=cmd_calibrate)
+    p = sub.add_parser("watch", help="демон: запись по окну + обработка")
+    p.add_argument("--status-json", action="store_true",
+                   help="режим для приложения: в stdout только строки JSON о состоянии, журнал — в stderr")
+    p.set_defaults(fn=cmd_watch)
+    p = sub.add_parser("control", help="команда работающему демону")
+    p.add_argument("action", choices=["record-now", "stop", "discard", "pause", "resume", "status"])
+    p.add_argument("--minutes", type=int, default=0, help="для pause: на сколько минут")
+    p.add_argument("--until-eod", action="store_true", help="для pause: до конца дня")
+    p.add_argument("--session", default="", help="для stop/discard: только если сейчас пишется эта сессия")
+    p.set_defaults(fn=cmd_control)
+    p = sub.add_parser("clips", help="вырезать фрагменты речи спикера (чтобы послушать, кто это)")
+    p.add_argument("session")
+    p.add_argument("speaker")
+    p.add_argument("--n", type=int, default=3)
+    p.set_defaults(fn=cmd_clips)
+    p = sub.add_parser("who", help="кого на встрече нужно назвать (JSON для окна «Кто это?»)")
+    p.add_argument("session")
+    p.add_argument("--clips", type=int, default=3, help="сколько фрагментов речи нарезать на спикера (0 — не резать)")
+    p.set_defaults(fn=cmd_who)
+    p = sub.add_parser("config", help="показать или изменить настройки (для окна настроек приложения)")
+    p.add_argument("action", choices=["get", "set"])
+    p.add_argument("key", nargs="?")
+    p.add_argument("value", nargs="?")
+    p.set_defaults(fn=cmd_config)
+    p = sub.add_parser("process", help="обработать сессию")
+    p.add_argument("session")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_process)
+    p = sub.add_parser("request", help="поставить заявку на транскрибацию (подхватит демон)")
+    p.add_argument("session")
+    p.set_defaults(fn=cmd_request)
+    sub.add_parser("pending", help="что ждёт обработки").set_defaults(fn=cmd_pending)
+    p = sub.add_parser("list", help="список сессий и статусов")
+    p.add_argument("--json", action="store_true", help="JSON, от новых к старым")
+    p.add_argument("--limit", type=int, default=0)
+    p.set_defaults(fn=cmd_list)
+    p = sub.add_parser("name", help="назвать спикера: «Спикер 2» -> имя, отпечаток в базу")
+    p.add_argument("session")
+    p.add_argument("speaker")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_name)
+    p = sub.add_parser("cleanup", help="сырые дорожки, срок хранения которых вышел (без --delete только показать)")
+    p.add_argument("--delete", action="store_true", help="удалить mic.wav/system.wav безвозвратно")
+    p.add_argument("--days", type=int, default=None, help="срок вместо [output] raw_keep_days")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_cleanup)
+    p = sub.add_parser("compare", help="прогнать модели распознавания по одной записи (тексты в <сессия>/compare/)")
+    p.add_argument("session")
+    p.add_argument("--models", default="", help="через запятую; по умолчанию все: whisper_mlx,parakeet,gigaam")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_compare)
+    p = sub.add_parser("models", help="модели распознавания: состояние и скачивание")
+    p.add_argument("action", choices=["list", "download"])
+    p.add_argument("model", nargs="?")
+    p.add_argument("--json", action="store_true", help="для list: JSON")
+    p.add_argument("--progress-json", action="store_true", help="для download: прогресс строками JSON в stdout")
+    p.set_defaults(fn=cmd_models)
+    p = sub.add_parser("render", help="перерисовать .txt из .json (после смены правил отображения)")
+    p.add_argument("session")
+    p.set_defaults(fn=cmd_render)
+    p = sub.add_parser("voices", help="база голосов")
+    p.add_argument("action", choices=["list", "rename", "remove"])
+    p.add_argument("name", nargs="?")
+    p.add_argument("new_name", nargs="?", help="для rename: новое имя")
+    p.add_argument("--merge", action="store_true", help="для rename: если новое имя уже есть — объединить образцы")
+    p.add_argument("--json", action="store_true", help="для list: JSON без самих отпечатков")
+    p.set_defaults(fn=cmd_voices)
+    p = sub.add_parser("bakeoff", help="сравнить ASR-модели")
+    p.add_argument("--audio", required=True)
+    p.add_argument("--ref", required=True, help="эталонный текст, исправленный вручную")
+    p.add_argument("--backends", default="whisper_mlx,parakeet")
+    p.add_argument("--terms", default="", help="термины через запятую (сколько нашлось дословно)")
+    p.add_argument("--out", default="bakeoff")
+    p.set_defaults(fn=cmd_bakeoff)
+
+    args = ap.parse_args(argv)
+    if args.config:
+        # Дочерние процессы (обработка сессии) должны читать тот же конфиг, что и демон.
+        os.environ["MEETSCRIBE_CONFIG"] = str(Path(args.config).expanduser().resolve())
+    cfg = load_config(Path(args.config) if args.config else None)
+    return args.fn(cfg, args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
