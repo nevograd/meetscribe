@@ -1,0 +1,34 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+_work/
+# отметки «модель проверена» — свои на каждом Mac (в .gitignore комментарий может стоять только отдельной строкой)
+models_checked.json
+.DS_Store
+
+# личные настройки этого Mac: термины и словарь замен (рабочие названия), свой bundle ID для сборки
+config.local.toml
+*.local.toml
+app/build.local.env
+
+# записи, стенограммы и база голосов живут вне репозитория (../recordings, ../voices, ../_test);
+# это страховка на случай, если папки окажутся внутри
+recordings/
+voices/
+_test/
+voices.json
+voices.json.bak
+speakers.json
+*.wav
+*.mp3
+*.m4a
+*.flac
+
+# секреты
+.env
+.env.*
+*.pem
+*.p12
+*.key

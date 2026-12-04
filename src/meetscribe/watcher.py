@@ -1,0 +1,372 @@
+"""Конечный автомат: окно встречи появилось -> запись, пропало -> стоп.
+
+Зависимости (список окон, рекордер, часы, уведомления, события, пауза, уровни, корзина) передаются
+снаружи — поэтому логика полностью тестируется без macOS.
+
+Кроме окна, записью управляет пользователь (через приложение или `meetscribe control`):
+  record-now — начать запись сейчас, даже без окна встречи (останавливается командой stop, а если окно
+               встречи за это время появилось — как обычная запись, после его закрытия);
+  stop       — остановить запись и обработать её как обычно;
+  discard    — «не записывать эту встречу»: остановить и убрать сессию в корзину.
+После stop/discard автозапись придерживается, пока окно этой встречи не закроется.
+
+Зависание захвата: audiorec жив, но файл хотя бы одной дорожки перестал расти (`[watch] hang_after_s`).
+Такая запись молча теряет встречу, поэтому Watcher останавливает рекордер, сохраняет записанную часть
+как обычную сессию и сразу начинает новую. Склейки частей нет: у встречи будет две стенограммы.
+"""
+from __future__ import annotations
+
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from .config import Config
+from .levels import MIC_SILENCE_DB, SYSTEM_SILENCE_DB
+from .status import write_status
+from .windows import WinInfo, window_matches
+
+COMMANDS = ("record-now", "stop", "discard")
+
+
+class Watcher:
+    MAX_RESTARTS = 3
+    START_RETRY_COOLDOWN_S = 30.0
+    HANG_STOP_TIMEOUT_S = 2.0             # зависшему рекордеру на SIGINT даём мало: каждая секунда — потерянная речь
+    STABLE_AFTER_S = 60.0                 # запись, прожившая столько, обнуляет счёт перезапусков подряд
+    HANG_GIVE_UP_COOLDOWN_S = 300.0       # зависания подряд исчерпали перезапуски — следующая попытка через столько
+    SCREEN_CHECK_EVERY_S = 30.0
+
+    def __init__(
+        self,
+        cfg: Config,
+        list_windows: Callable[[], list[WinInfo]],
+        recorder,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], datetime] = datetime.now,
+        notify: Callable[[str, str], None] = lambda t, m: None,
+        log: Callable[[str], None] = print,
+        event: Callable[[str, dict], None] = lambda kind, data: None,
+        paused: Callable[[], bool] = lambda: False,
+        measure_levels: Callable[[Path], dict] | None = None,
+        discard: Callable[[Path], object] | None = None,
+        screen_ok: Callable[[], bool | None] | None = None,
+        track_sizes: Callable[[Path], dict] | None = None,
+    ):
+        self.cfg = cfg
+        self.list_windows = list_windows
+        self.recorder = recorder
+        self.clock = clock
+        self.wall = wall
+        self.notify = notify
+        self.log = log
+        self.event = event                    # машинные события для приложения (см. daemon.Reporter)
+        self.paused = paused                  # автозапись на паузе или выключена
+        self.measure_levels = measure_levels  # папка сессии -> {"mic": пик дБ | None, "system": ...}
+        self.discard = discard                # убрать папку сессии в корзину
+        self.screen_ok = screen_ok            # есть ли разрешение «Запись экрана»
+        self.track_sizes = track_sizes        # папка сессии -> {"mic": байт | None, "system": ...}; None — не следить
+        self._sizes: dict[str, int] = {}
+        self._grew_at: dict[str, float] = {}
+        self.state = "idle"
+        self.session_dir: Path | None = None
+        self.started_at: str | None = None    # время начала записи (ISO) — для строки статуса
+        self.problem: str | None = None       # из-за чего запись сейчас не начнётся
+        self._problem_code: str | None = None
+        self._hits = 0
+        self._started = 0.0
+        self._last_seen = 0.0
+        self._cooldown_until = 0.0
+        self._restarts = 0
+        self._list_error_notified = False
+        self._pending: str | None = None      # команда пользователя до ближайшего опроса
+        self._manual = False                  # запись начата вручную и окна встречи ещё не было
+        self._hold = False                    # после stop/discard: не начинать заново, пока окно не закроется
+        self._hold_absent_since: float | None = None
+        self._levels_done = False
+        self._screen_allowed = True
+        self._screen_checked = float("-inf")
+
+    @property
+    def recording(self) -> bool:
+        return self.state == "recording"
+
+    @property
+    def current_session(self) -> str | None:
+        return self.session_dir.name if self.session_dir else None
+
+    def command(self, name: str) -> None:
+        if name not in COMMANDS:
+            raise ValueError(f"неизвестная команда: {name}")
+        self._pending = name
+
+    # -- проблемы, из-за которых автозапись не работает ---------------------------------
+    def _set_problem(self, code: str, message: str) -> None:
+        if self.problem == message:
+            return
+        self.problem, self._problem_code = message, code
+        self.log(message)
+        self.event("error", {"code": code, "message": message})
+
+    def _clear_problem(self, *codes: str) -> None:
+        if self.problem is not None and (not codes or self._problem_code in codes):
+            self.problem = self._problem_code = None
+            self.event("error_cleared", {})
+
+    def _presence(self, wins: list[WinInfo], now: float) -> tuple[bool, bool]:
+        """(есть окно встречи, «слепота»). Слепота — заголовки окон не видны: правило окна тогда
+        не отличит звонок от главного окна, и запись началась бы просто при открытом приложении встреч."""
+        app = self.cfg.app
+        if not app.owner_name or not app.bundle_id:
+            # Без имени приложения встречей считалось бы любое окно на экране.
+            self._set_problem("windows", "не задано приложение для встреч: впишите [app] owner_name и bundle_id "
+                                         "в config.local.toml (образец — config.local.example.toml)")
+            return False, True
+        own = [w for w in wins if app.owner_name.lower() in w.owner.lower()]
+        matching = [w for w in own if window_matches(w, app)]
+        if self.screen_ok is not None and now - self._screen_checked >= self.SCREEN_CHECK_EVERY_S:
+            self._screen_checked = now
+            try:
+                self._screen_allowed = self.screen_ok() is not False
+            except Exception:  # noqa: BLE001
+                self._screen_allowed = True
+        if not self._screen_allowed or (matching and not any(w.title for w in own)):
+            self._set_problem("screen_recording", "нет разрешения «Запись экрана»: заголовки окон не видны, "
+                                                  "окно встречи не отличить от главного")
+            return False, True
+        self._clear_problem("screen_recording", "windows")
+        return bool(matching), False
+
+    # -- основной шаг ---------------------------------------------------------------
+    def tick(self) -> None:
+        now = self.clock()
+        cmd, self._pending = self._pending, None
+        try:
+            wins = self.list_windows()
+            self._list_error_notified = False
+        except Exception as e:  # noqa: BLE001 - демон не должен падать из-за окон
+            self.log(f"не удалось получить список окон: {e}")
+            if not self._list_error_notified:
+                self.notify("meetscribe", f"Не вижу окна: {e}")
+                self._list_error_notified = True
+            self._set_problem("windows", f"не вижу окна: {e}")
+            # команды пользователя выполняем и вслепую
+            if cmd in ("stop", "discard") and self.state == "recording":
+                self._user_stop(cmd, now)
+            elif cmd == "record-now" and self.state == "idle":
+                self._start(now, manual=True)
+            return
+        present, blind = self._presence(wins, now)
+
+        if self.state == "idle":
+            if cmd == "record-now":
+                self._hold = False
+                self._start(now, manual=True)
+                return
+            if not present:
+                self._restarts = 0
+                self._clear_problem("recorder")
+            if self._hold:
+                if present:
+                    self._hold_absent_since = None
+                else:
+                    if self._hold_absent_since is None:
+                        self._hold_absent_since = now
+                    if now - self._hold_absent_since >= self.cfg.watch.stop_after_s:
+                        self._hold = False
+                self._hits = 0
+                return
+            if blind or self.paused():
+                self._hits = 0
+                return
+            if now < self._cooldown_until:
+                return
+            self._hits = self._hits + 1 if present else 0
+            if self._hits >= self.cfg.watch.start_after_polls:
+                self._start(now)
+            return
+
+        # state == recording
+        if cmd in ("stop", "discard"):
+            self._user_stop(cmd, now)
+            return
+        if present:
+            self._last_seen = now
+            self._manual = False
+        if not self.recorder.alive():
+            self._on_unexpected_exit(now, present)
+            return
+        stalled = self._stalled_tracks(now)
+        if stalled:
+            self._on_hang(now, present, stalled)
+            return
+        self._check_levels(now)
+        if not self._manual and now - self._last_seen >= self.cfg.watch.stop_after_s:
+            self._finish("окно встречи закрыто", now)
+        elif now - self._started >= self.cfg.watch.max_duration_s:
+            self._finish("достигнута максимальная длительность", now)
+
+    # -- переходы -------------------------------------------------------------------
+    def _unique_name(self) -> str:
+        base = self.wall().strftime("%Y-%m-%d_%H%M")
+        name, n = base, 2
+        while (self.cfg.recordings_dir / name).exists():
+            name = f"{base}_{n}"
+            n += 1
+        return name
+
+    def _start(self, now: float, manual: bool = False) -> None:
+        name = self._unique_name()
+        try:
+            self.session_dir = self.recorder.start(name)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"запись не стартовала: {e}")
+            self.notify("meetscribe: запись не началась", str(e)[:200])
+            self._cooldown_until = now + self.START_RETRY_COOLDOWN_S
+            self._hits = 0
+            self.session_dir = None
+            self._set_problem("recorder", f"запись не началась: {str(e)[:200]}")
+            return
+        self.state = "recording"
+        self._started = now
+        self._last_seen = now
+        self._manual = manual
+        self._levels_done = False
+        self._sizes, self._grew_at = {}, {}
+        self.started_at = self.wall().astimezone().isoformat(timespec="seconds")
+        self._clear_problem("recorder")
+        # pid рекордера нужен, чтобы после аварии движка найти и остановить осиротевший audiorec (daemon.recover)
+        write_status(self.session_dir, "recording", "идёт запись",
+                     recorder_pid=getattr(getattr(self.recorder, "proc", None), "pid", None))
+        self.log(f"запись началась: {name}" + (" (вручную)" if manual else ""))
+        self.notify("meetscribe", "Запись встречи началась")
+        self.event("recording_started", {"session": name, "manual": manual})
+
+    def _finish(self, reason: str, now: float, discard: bool = False, stop_timeout: float | None = None) -> None:
+        sd = self.session_dir
+        rc = None
+        try:
+            rc = self.recorder.stop() if stop_timeout is None else self.recorder.stop(stop_timeout)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"ошибка остановки рекордера: {e}")
+        duration = now - self._started
+        result, trash = None, None
+        if sd is not None:
+            if discard:
+                result = "deleted"
+                try:
+                    trash = self.discard(sd) if self.discard else None
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"не удалось убрать {sd.name} в корзину: {e}")
+                if trash is not None:
+                    self.log(f"{sd.name} убрана в корзину: {trash}")
+                if trash is None:      # убрать не получилось — хотя бы не обрабатывать
+                    result = "discarded"
+                    write_status(sd, "discarded", reason)
+            elif duration < self.cfg.watch.min_duration_s:
+                result = "discarded"
+                write_status(sd, "discarded", f"слишком короткая запись ({duration:.0f} с)")
+            else:
+                result = "recorded"
+                write_status(sd, "recorded", reason, duration_s=round(duration, 1), recorder_rc=rc)
+        self.log(f"запись остановлена ({reason}), {duration:.0f} с")
+        name = sd.name if sd is not None else None
+        self.state = "idle"
+        self.session_dir = None
+        self.started_at = None
+        self._hits = 0
+        self._manual = False
+        self.event("recording_stopped", {"session": name, "reason": reason, "duration_s": round(duration, 1),
+                                         "result": result, "trash": str(trash) if trash else None})
+
+    def _user_stop(self, cmd: str, now: float) -> None:
+        if cmd == "discard":
+            self._finish("запись отменена пользователем", now, discard=True)
+        else:
+            self._finish("остановлено вручную", now)
+        self._hold = True
+        self._hold_absent_since = None
+
+    def _on_unexpected_exit(self, now: float, present: bool) -> None:
+        rc = self.recorder.returncode
+        name = self.current_session
+        if now - self._started >= self.STABLE_AFTER_S:
+            self._restarts = 0
+        self.log(f"рекордер неожиданно завершился (код {rc})")
+        self._finish(f"рекордер завершился с кодом {rc}", now)
+        self.notify("meetscribe: запись прервалась", f"audiorec завершился с кодом {rc}")
+        self.event("recorder_crashed", {"session": name, "rc": rc})
+        if present and self._restarts < self.MAX_RESTARTS:
+            self._restarts += 1
+            self._start(now)
+
+    def _stalled_tracks(self, now: float) -> dict[str, float]:
+        """Дорожки, которые перестали расти: {"system": сколько секунд стоит}. Пусто — запись идёт."""
+        limit = self.cfg.watch.hang_after_s
+        if self.track_sizes is None or limit <= 0 or self.session_dir is None:
+            return {}
+        try:
+            sizes = self.track_sizes(self.session_dir)
+        except Exception as e:  # noqa: BLE001 - наблюдение не должно ронять запись
+            self.log(f"не удалось узнать размеры дорожек: {e}")
+            return {}
+        for track, size in sizes.items():
+            if size is not None and size > self._sizes.get(track, -1):
+                self._sizes[track] = size
+                self._grew_at[track] = now
+        if not self._sizes:                     # за всё время не появилось ни одного файла
+            idle = now - self._started
+            return {t: idle for t in sizes} if idle >= limit else {}
+        return {t: now - self._grew_at[t] for t in self._sizes if now - self._grew_at[t] >= limit}
+
+    def _on_hang(self, now: float, present: bool, stalled: dict[str, float]) -> None:
+        name, manual = self.current_session, self._manual
+        if now - self._started >= self.STABLE_AFTER_S:      # сбой раз в полчаса — не «подряд»
+            self._restarts = 0
+        tracks = sorted(stalled)
+        idle = max(stalled.values())
+        what = f"{', '.join(tracks)} не растёт {idle:.0f} с"
+        self.log(f"захват звука завис: {what} — останавливаю рекордер и начинаю запись заново")
+        self._finish(f"захват звука завис ({what})", now, stop_timeout=self.HANG_STOP_TIMEOUT_S)
+        restart = (present or manual) and self._restarts < self.MAX_RESTARTS
+        self.notify("meetscribe: запись перезапущена" if restart else "meetscribe: запись прервалась",
+                    f"Захват звука завис ({what})")
+        self.event("recorder_hung", {"session": name, "tracks": tracks, "idle_s": round(idle), "restarted": restart})
+        if restart:
+            self._restarts += 1
+            self._start(now, manual=manual)
+        else:
+            # Перезапуски подряд не помогли: без паузы запись стартовала бы и висла каждые ~20 с, плодя пустые сессии.
+            self._cooldown_until = now + self.HANG_GIVE_UP_COOLDOWN_S
+            self._set_problem("recorder", f"захват звука зависает раз за разом ({what}); следующая попытка записи "
+                                          f"через {self.HANG_GIVE_UP_COOLDOWN_S / 60:.0f} мин")
+
+    def _check_levels(self, now: float) -> None:
+        """Один раз в начале записи: не молчит ли микрофон (закрытая крышка, не тот вход) и слышно ли приложение встреч."""
+        if self._levels_done or self.measure_levels is None or self.session_dir is None:
+            return
+        if now - self._started < self.cfg.watch.level_check_after_s:
+            return
+        self._levels_done = True
+        try:
+            lv = self.measure_levels(self.session_dir)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"не удалось измерить уровни дорожек: {e}")
+            return
+        name, mic, system = self.session_dir.name, lv.get("mic"), lv.get("system")
+        self.log(f"уровни через {now - self._started:.0f} с записи: mic {mic} дБ, system {system} дБ")
+        ok = True
+        if mic is None or mic <= MIC_SILENCE_DB:
+            ok = False
+            self.notify("meetscribe: микрофон молчит", "Микрофон вас не слышит: крышка закрыта или выбран не тот вход")
+            self.event("mic_silent", {"session": name, "peak_db": mic})
+        if system is None or system <= SYSTEM_SILENCE_DB:
+            ok = False
+            self.notify("meetscribe", "Не слышно собеседников")
+            self.event("system_silent", {"session": name, "peak_db": system})
+        if ok:
+            self.event("levels_ok", {"session": name, "mic_db": mic, "system_db": system})
+
+    def shutdown(self) -> None:
+        if self.state == "recording":
+            self._finish("watcher остановлен", self.clock())

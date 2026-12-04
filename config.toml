@@ -1,0 +1,69 @@
+# Конфиг meetscribe. Пути считаются от папки, где лежит этот файл.
+
+[paths]
+recordings = "../recordings"          # сюда audiorec пишет сессии, здесь же лежат mp3/txt/json
+voices     = "../voices/voices.json"  # база голосов (биометрия! не синхронизировать в облако)
+
+[app]                                  # как Watcher узнаёт, что идёт встреча
+# Имя приложения для встреч, его bundle ID и правило главного окна у каждого свои: впишите их в
+# config.local.toml (образец — config.local.example.toml). Подбор: `meetscribe windows`, `meetscribe calibrate`.
+owner_name         = ""                # имя приложения, как в списке окон (`meetscribe windows`)
+bundle_id          = ""                # bundle ID: osascript -e 'id of app "<имя приложения>"'
+title_regex        = ""                # пусто: встреча = любое подходящее окно приложения, кроме исключённых ниже
+exclude_title_regex = ""               # заголовок главного окна, если звонок идёт в отдельном окне: "^<имя приложения>$"
+min_width          = 300
+min_height         = 200
+require_on_screen  = false
+layer              = 0                 # 0 = обычные окна, -1 = не проверять
+
+[recorder]
+binary      = "audiorec"
+sample_rate = 16000
+extra_args  = []
+
+[watch]
+poll_s            = 2.0
+start_after_polls = 3                  # окно должно продержаться N опросов подряд
+stop_after_s      = 20.0               # окно пропало на столько секунд -> стоп
+min_duration_s    = 30.0               # короче — считаем случайной записью
+max_duration_s    = 14400.0
+auto_record       = true               # записывать встречи автоматически (выключается в настройках приложения)
+auto_process      = true               # сразу транскрибировать после встречи
+level_check_after_s = 45.0             # через столько секунд записи проверить, что дорожки не молчат
+hang_after_s      = 15.0               # файл дорожки не растёт столько секунд при живом audiorec -> запись перезапускается; 0 — не следить
+defer_processing_while_recording = true
+
+[asr]
+backend  = "gigaam"               # whisper_mlx | parakeet | gigaam — выбирается в настройках приложения
+model    = "mlx-community/whisper-large-v3-turbo"   # модель Whisper; у parakeet и gigaam модель своя (meetscribe models list)
+language = "ru"
+min_track_db = -55.0                   # дорожка тише этого — считаем пустой
+# Термины для подсказки Whisper и словарь замен после распознавания — личные, поэтому
+# лежат не здесь, а в config.local.toml рядом: его нет в git, образец — config.local.example.toml.
+# Настройки приложения (раздел «Термины») и `meetscribe config set asr.glossary|asr.replacements` пишут туда.
+# Значения из config.local.toml перекрывают этот файл по ключам.
+glossary = []
+
+[diarization]
+model        = "pyannote/speaker-diarization-community-1"
+device       = "mps"                   # mps | cpu
+num_speakers = 0                       # 0 = определять автоматически
+min_speakers = 0
+max_speakers = 0
+
+[speakers]
+self_name           = "Я"              # дорожка микрофона = вы; своё имя — в настройках приложения (хранится в config.local.toml)
+match_threshold     = 0.65             # косинусная близость для уверенного совпадения (КАЛИБРОВАТЬ)
+uncertain_threshold = 0.50             # ниже — неизвестный спикер
+min_enroll_speech_s = 15.0
+min_person_speech_s = 10.0             # меньше — «мало речи»: не считаем отдельным человеком, в базу не пишем
+glue_low_speech_s   = 1.0              # обрывок спикера с «мало речи» ближе этого (с) к чужой реплике — её часть; 0 — не трогать
+max_samples_per_person = 20
+
+[output]
+mp3_bitrate   = "96k"
+delete_raw    = false                  # удалять mic.wav/system.wav сразу после успешной обработки
+raw_keep_days = 7                      # удалять mic.wav/system.wav через столько суток после готовой стенограммы (mp3 и текст остаются);
+                                       # 0 — хранить всегда. Файл .keep в папке встречи — её дорожки не трогать. Посмотреть: meetscribe cleanup
+utterance_gap_s = 2.5
+dedupe_bleed  = true                   # убирать эхо собеседников из дорожки микрофона

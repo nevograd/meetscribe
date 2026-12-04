@@ -1,0 +1,283 @@
+import Foundation
+import Testing
+@testable import MeetscribeCore
+
+@Suite struct EngineJSON {
+    // Образцы — настоящий вывод движка на синтетической встрече (пути сокращены).
+    @Test func listJSON() throws {
+        let json = #"[{"session": "2026-12-03_2030", "dir": "/r/2026-12-03_2030", "state": "done", "message": "11 реплик, спикеров: 3, неопознано: 2", "unknown_speakers": 2, "low_speech_speakers": 0, "txt": "/r/2026-12-03_2030/2026-12-03_2030.txt", "mp3": "/r/2026-12-03_2030/2026-12-03_2030.mp3"}, {"session": "2026-12-04_1100", "dir": "/r/2026-12-04_1100", "state": null, "message": "", "unknown_speakers": 0, "low_speech_speakers": 0, "txt": null, "mp3": null}]"#
+        let list = try JSONDecoder().decode([SessionInfo].self, from: Data(json.utf8))
+        #expect(list.count == 2 && list[0].unknownSpeakers == 2 && list[0].hasUnnamed)
+        #expect(list[0].summary == "11 реплик, спикеров: 3, неопознано: 2")
+        #expect(list[1].state == nil && list[1].summary == "нет статуса" && !list[1].hasUnnamed)
+    }
+
+    @Test func whoJSON() throws {
+        let json = #"{"session": "2026-12-03_2030", "dir": "/r/2026-12-03_2030", "txt": "/r/2026-12-03_2030/2026-12-03_2030.txt", "speakers": [{"key": "SPEAKER_01", "label": "Спикер 2", "speech_s": 250.4, "status": "uncertain", "candidate": "Иван", "score": 0.58, "low_speech": false, "clips": [{"path": "/r/2026-12-03_2030/clips/SPEAKER_01_1.mp3", "start": 9.8, "end": 17.8, "text": "Давайте обсудим сроки."}]}, {"key": "SPEAKER_00", "label": "Спикер 1", "speech_s": 3.8, "status": "unknown", "candidate": null, "score": 0.0, "low_speech": true, "clips": []}], "known_names": ["Иван", "Мария"]}"#
+        let who = try JSONDecoder().decode(WhoResult.self, from: Data(json.utf8))
+        #expect(who.speakers.count == 2 && who.knownNames == ["Иван", "Мария"])
+        #expect(who.speakers[0].title == "Спикер 2 — 4:10 речи")
+        #expect(who.speakers[0].candidateText == "похоже на: Иван, 58%")
+        #expect(who.speakers[0].clips[0].text == "Давайте обсудим сроки.")
+        #expect(who.speakers[1].lowSpeech && who.speakers[1].candidateText == nil)
+    }
+
+    @Test func nameJSON() throws {
+        let ok = try JSONDecoder().decode(NameResult.self, from: Data(#"{"speaker": "SPEAKER_01", "name": "Иван", "samples_in_db": 3, "warnings": []}"#.utf8))
+        #expect(ok.samplesInDb == 3 && ok.warnings.isEmpty)
+        let low = try JSONDecoder().decode(NameResult.self, from: Data(#"{"speaker": "SPEAKER_00", "name": "Мария", "samples_in_db": null, "warnings": ["мало речи (4 с < 10 с): в базу голосов не записан, имя проставлено только в стенограмме"]}"#.utf8))
+        #expect(low.samplesInDb == nil && low.warnings.count == 1)
+    }
+
+    @Test func configJSON() throws {
+        let json = #"{"config": "/p/config.toml", "values": {"paths.recordings": "../recordings", "speakers.self_name": "Андрей", "watch.auto_record": true, "watch.auto_process": true, "output.delete_raw": false, "app.owner_name": "Созвон", "app.bundle_id": "com.example.calls", "app.title_regex": "", "app.exclude_title_regex": "^Созвон$", "app.min_width": 300, "app.min_height": 200, "app.layer": 0, "app.require_on_screen": false, "paths.voices": "../voices/voices.json", "recordings_dir": "/p/recordings", "voices_path": "/p/voices/voices.json"}, "editable": ["output.delete_raw", "paths.recordings", "speakers.self_name", "watch.auto_process", "watch.auto_record"]}"#
+        let c = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(json.utf8))
+        #expect(c.string("speakers.self_name") == "Андрей" && c.bool("watch.auto_record") && !c.bool("output.delete_raw"))
+        #expect(c.int("app.min_width") == 300 && c.string("app.exclude_title_regex") == "^Созвон$")
+        #expect(c.string("recordings_dir") == "/p/recordings" && c.editable.contains("paths.recordings"))
+    }
+
+    @Test func sessionNames() {
+        #expect(SessionInfo.prettyName("2026-12-04_1426") == "04.12.2026 14:26")
+        #expect(SessionInfo.prettyName("2026-12-04_1426_2") == "04.12.2026 14:26 (2)")
+        #expect(SessionInfo.prettyName("test-20260101-120000") == "test-20260101-120000")
+        #expect(SessionInfo.prettyName("планёрка") == "планёрка")
+    }
+}
+
+@Suite struct EnginePlumbing {
+    @Test func engineConfigPrecedence() {
+        let info: [String: Any] = ["MeetscribePython": "/venv/bin/python", "MeetscribeConfig": "/proj/config.toml"]
+        #expect(EngineConfig.resolve(env: [:], info: info, home: "/Users/x")
+                == EngineConfig(python: "/venv/bin/python", configPath: "/proj/config.toml"))
+        #expect(EngineConfig.resolve(env: ["MEETSCRIBE_CONFIG": "/tmp/c.toml"], info: info, home: "/Users/x").configPath == "/tmp/c.toml")
+        let d = EngineConfig.resolve(env: [:], info: [:], home: "/Users/x")
+        #expect(d.python == "/Users/x/.local/share/meetscribe-venv/bin/python")
+        #expect(d.arguments(["watch", "--status-json"]) == ["-m", "meetscribe", "--config", d.configPath, "watch", "--status-json"])
+    }
+
+    @Test func childEnvironmentHasHomebrewAndUnbufferedOutput() {
+        let c = EngineConfig(python: "/p", configPath: "/c.toml")
+        let env = c.environment(base: ["PATH": "/usr/bin:/bin", "HOME": "/Users/x"])
+        #expect(env["PATH"] == "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin")
+        #expect(env["PYTHONUNBUFFERED"] == "1" && env["MEETSCRIBE_CONFIG"] == "/c.toml" && env["HOME"] == "/Users/x")
+        #expect(c.environment(base: [:])["PATH"]?.hasPrefix("/opt/homebrew/bin") == true)
+    }
+
+    @Test func lineBufferSurvivesSplitCyrillic() {
+        var b = LineBuffer()
+        let bytes = Array(#"{"state":"idle","message":"жду встречу"}"#.utf8) + [0x0A] + Array("хвост".utf8)
+        var lines: [String] = []
+        for chunk in stride(from: 0, to: bytes.count, by: 3) {          // 3 байта — рвём двухбайтовые буквы
+            lines += b.feed(Data(bytes[chunk..<min(chunk + 3, bytes.count)]))
+        }
+        #expect(lines == [#"{"state":"idle","message":"жду встречу"}"#])
+        #expect(EngineStatus.parse(line: lines[0])?.message == "жду встречу")
+        #expect(b.flush() == "хвост" && b.flush() == nil)
+        #expect(b.feed(Data("a\nb\n\nc".utf8)) == ["a", "b", ""])
+    }
+}
+
+@Suite struct Menu {
+    let sessions = [
+        SessionInfo(session: "2026-12-04_1426", dir: "/r/a", state: "done", message: "29 реплик, спикеров: 2, неопознано: 1, с малой речью: 1",
+                    unknownSpeakers: 1, lowSpeechSpeakers: 1, txt: "/r/a/a.txt", mp3: "/r/a/a.mp3"),
+        SessionInfo(session: "2026-12-03_1530", dir: "/r/b", state: "recorded"),
+    ]
+
+    func titles(_ items: [MenuEntry]) -> [String] { items.flatMap { $0.dump() } }
+
+    @Test func idleMenu() throws {
+        let tz = try #require(TimeZone(identifier: "Europe/Moscow"))
+        let items = MenuModel.build(status: EngineStatus(state: .idle, autoRecord: true), engineStopped: nil,
+                                    sessions: sessions, timeZone: tz)
+        #expect(titles(items) == [
+            "Жду встречу  (неактивен)",
+            "────",
+            "Записать сейчас",
+            "Пауза автозаписи",
+            "    На 1 час",
+            "    До конца дня",
+            "    Выключить (пока не включу сам)",
+            "────",
+            "Последние встречи",
+            "    04.12.2026 14:26 — 29 реплик, спикеров: 2, неопознано: 1, с малой речью: 1",
+            "        Открыть стенограмму",
+            "        Открыть запись (mp3)",
+            "        Показать в Finder",
+            "        Кто это?…",
+            "    03.12.2026 15:30 — ждёт обработки",
+            "        Показать в Finder",
+            "Кто это?… (04.12.2026 14:26, не названо: 1)",
+            "Открыть папку записей",
+            "────",
+            "Настройки…",
+            "Журнал",
+            "────",
+            "Выход",
+        ])
+        #expect(items.first { $0.title.hasPrefix("Кто это?") }?.action == .who(session: "2026-12-04_1426"))
+    }
+
+    @Test func recordingMenu() throws {
+        let now = try #require(StatusPresenter.parseDate("2026-12-04T11:23:15+03:00"))
+        let s = EngineStatus(state: .recording, session: "2026-12-04_1100", since: "2026-12-04T11:00:00+03:00", autoRecord: true)
+        let t = titles(MenuModel.build(status: s, engineStopped: nil, sessions: [], now: now))
+        #expect(t[0] == "● Запись 00:23:15  (неактивен)" && t[1] == "Сессия 2026-12-04_1100  (неактивен)")
+        #expect(t.contains("Остановить запись") && !t.contains("Записать сейчас"))
+        #expect(t.contains("Последние встречи: пока нет  (неактивен)") && t.contains("Кто это?… (все названы)  (неактивен)"))
+        #expect(t.last == "Выход (запись будет остановлена и сохранена)")
+    }
+
+    @Test func pausedAndDisabled() {
+        let paused = titles(MenuModel.build(status: EngineStatus(state: .idle, pausedUntil: "forever", autoRecord: true),
+                                             engineStopped: nil, sessions: []))
+        #expect(paused[0].hasPrefix("Автозапись на паузе") && paused.contains("Возобновить автозапись") && !paused.contains("Пауза автозаписи"))
+        let off = titles(MenuModel.build(status: EngineStatus(state: .idle, autoRecord: false), engineStopped: nil, sessions: []))
+        #expect(off.contains("Автозапись выключена в настройках  (неактивен)") && off.contains("Записать сейчас"))
+    }
+
+    @Test func engineStoppedAndMissingPermissions() {
+        let items = MenuModel.build(status: EngineStatus(state: .idle), engineStopped: "движок упал 3 раза подряд (последний код 1)",
+                                    sessions: [], permissions: Permissions(screenRecording: false, microphone: false))
+        let t = titles(items)
+        #expect(t[0] == "Движок остановлен: движок упал 3 раза подряд (последний код 1)  (неактивен)")
+        #expect(t[1] == "Перезапустить движок")
+        #expect(t.contains("⚠ Нет разрешения «Запись экрана» — открыть настройки…"))
+        #expect(t.contains("⚠ Нет разрешения «Микрофон» — открыть настройки…"))
+        #expect(t.contains("Записать сейчас  (неактивен)") && t.contains("Журнал") && t.contains("Настройки…"))
+        let starting = titles(MenuModel.build(status: nil, engineStopped: nil, sessions: []))
+        #expect(starting[0] == "Запускаю движок…  (неактивен)" && starting.contains("Записать сейчас  (неактивен)"))
+    }
+
+    @Test func onlyFiveRecentAndLowSpeechAloneDoesNotNag() {
+        var many = (1...7).map { SessionInfo(session: "2026-12-0\($0)_1000", dir: "/r/\($0)", state: "done", txt: "/t") }
+        many[0].lowSpeechSpeakers = 2                                   // только «мало речи» — не зовём называть
+        let items = MenuModel.build(status: EngineStatus(state: .idle), engineStopped: nil, sessions: many)
+        let recent = items.first { $0.title == "Последние встречи" }
+        #expect(recent?.children.count == 5)
+        #expect(recent?.children[0].children.last?.title == "Кто это?…")   // но послушать и подписать можно
+        #expect(items.contains { $0.title == "Кто это?… (все названы)" })
+    }
+}
+
+@Suite struct SettingsJSON {
+    // Образцы — настоящий вывод `meetscribe models list --json`, `voices list --json`, `config get` (сокращён).
+    static let models = #"{"selected": "whisper_mlx", "models": [{"id": "whisper_mlx", "title": "Whisper large-v3-turbo", "repo": "mlx-community/whisper-large-v3-turbo", "note": "OpenAI, MLX. Многоязычная, учитывает список терминов.", "uses_glossary": true, "selected": true, "installed": true, "install_hint": "uv sync --extra whisper", "downloaded": true, "size_bytes": 1613978493, "expected_bytes": 1614000000, "verified": {"ok": true, "error": null, "audio_s": 294.6, "asr_s": 141.0, "speed_x": 4.2, "words_total": 663, "utterances": 29, "session": "test-20260101-120000", "checked_at": "2026-12-04T17:41:02+03:00"}, "last_check": {"ok": true, "error": null, "audio_s": 294.6, "asr_s": 141.0, "speed_x": 4.2, "words_total": 663, "utterances": 29, "session": "test-20260101-120000", "checked_at": "2026-12-04T17:41:02+03:00"}}, {"id": "parakeet", "title": "Parakeet TDT v3", "repo": "mlx-community/parakeet-tdt-0.6b-v3", "note": "NVIDIA, MLX.", "uses_glossary": false, "selected": false, "installed": false, "install_hint": "uv sync --extra parakeet", "downloaded": false, "size_bytes": null, "expected_bytes": 2509000000, "verified": null, "last_check": {"ok": false, "error": "RuntimeError: не взлетело", "audio_s": null, "asr_s": null, "speed_x": null, "words_total": null, "utterances": null, "session": "test-20260101-120000", "checked_at": "2026-12-04T17:45:00+03:00"}}, {"id": "gigaam", "title": "GigaAM v3 (e2e, с пунктуацией)", "repo": "istupakov/gigaam-v3-onnx", "note": "Сбер, ONNX.", "uses_glossary": false, "selected": false, "installed": true, "install_hint": "uv sync --extra gigaam", "downloaded": false, "size_bytes": null, "expected_bytes": 895000000, "verified": null, "last_check": null}]}"#
+
+    @Test func modelList() throws {
+        let list = try JSONDecoder().decode(ModelList.self, from: Data(Self.models.utf8))
+        let tz = TimeZone(identifier: "Europe/Moscow")!
+        #expect(list.selected == "whisper_mlx" && list.models.map(\.id) == ["whisper_mlx", "parakeet", "gigaam"])
+        let w = list.models[0]
+        #expect(w.selected && w.downloaded && w.isVerified && w.usesGlossary && w.blocker == nil)
+        #expect(w.sizeText == "скачана, 1,6 ГБ")
+        #expect(w.checkText(timeZone: tz) == "прошла проверочный прогон: 04.12.2026, запись test-20260101-120000, 663 слов, распознавание заняло 2:21 (в 4,2 раза быстрее звука)")
+        let p = list.models[1]
+        #expect(!p.isVerified && !p.downloaded && p.sizeText == "не скачана, ≈ 2,5 ГБ")
+        #expect(p.blocker == "не установлен пакет Python: uv sync --extra parakeet")
+        #expect(p.checkText(timeZone: tz) == "проверочный прогон не прошла: RuntimeError: не взлетело")
+        let g = list.models[2]
+        #expect(!g.isVerified && g.sizeText == "не скачана, ≈ 895 МБ" && g.checkText(timeZone: tz) == "проверочного прогона не было")
+    }
+
+    /// Отметка «проверена» — только при ok == true в поле verified; запись о неудачном прогоне её не даёт.
+    @Test func verifiedNeedsPassedRun() throws {
+        var m = try JSONDecoder().decode(ModelList.self, from: Data(Self.models.utf8)).models[0]
+        m.verified = nil
+        #expect(!m.isVerified)
+        m.verified = ModelCheck(ok: false, error: "сломалась", session: nil, audioS: nil, asrS: nil, speedX: nil,
+                                wordsTotal: nil, utterances: nil, checkedAt: nil)
+        #expect(!m.isVerified)
+    }
+
+    @Test func bytes() {
+        #expect(ByteFormat.text(0) == "0 Б" && ByteFormat.text(1500) == "2 КБ" && ByteFormat.text(894_738_353) == "895 МБ")
+        #expect(ByteFormat.text(999_700_000) == "1,0 ГБ" && ByteFormat.text(2_509_044_141) == "2,5 ГБ")
+        #expect(ByteFormat.text(-5) == "0 Б")
+    }
+
+    @Test func downloadProgress() {
+        let p = DownloadProgress.parse(line: #"{"model": "gigaam", "phase": "download", "done": 314065309, "total": 894739424}"#)
+        #expect(p?.model == "gigaam" && p?.phase == "download" && p?.text == "314 МБ из 895 МБ, 35%")
+        #expect(abs((p?.fraction ?? 0) - 0.351) < 0.001)
+        let start = DownloadProgress.parse(line: #"{"model": "gigaam", "phase": "download", "done": 0, "total": 0}"#)
+        #expect(start?.fraction == nil && start?.text == "подключаюсь…")
+        let err = DownloadProgress.parse(line: #"{"model": "parakeet", "phase": "error", "message": "скачивание не удалось: сеть"}"#)
+        #expect(err?.phase == "error" && err?.message == "скачивание не удалось: сеть" && err?.done == nil)
+        #expect(DownloadProgress.parse(line: #"{"model": "parakeet", "phase": "cancelled"}"#)?.phase == "cancelled")
+        #expect(DownloadProgress.parse(line: "Fetching 6 files: 17%") == nil && DownloadProgress.parse(line: "") == nil)
+        let over = DownloadProgress(model: "x", phase: "download", done: 120, total: 100)
+        #expect(over.fraction == 1)
+    }
+
+    @Test func people() throws {
+        let json = #"{"path": "/v/voices.json", "people": [{"name": "Борис", "samples": 1, "speech_s": 88.1, "last_added": "2026-12-04T14:03:11+00:00", "sources": ["test-20260101-120000"]}, {"name": "Иван", "samples": 3, "speech_s": 250.0, "last_added": null, "sources": []}]}"#
+        let list = try JSONDecoder().decode(PeopleList.self, from: Data(json.utf8))
+        #expect(list.people.count == 2 && list.path == "/v/voices.json")
+        #expect(list.people[0].detail == "образцов голоса: 1 · 1:28 речи · встреч: 1")
+        #expect(list.people[1].detail == "образцов голоса: 3 · 4:10 речи" && list.people[1].lastAdded == nil)
+        let r = try JSONDecoder().decode(RenameResult.self, from: Data(#"{"name": "Мария", "samples": 2, "merged": true}"#.utf8))
+        #expect(r.merged && r.samples == 2 && r.name == "Мария")
+    }
+
+    @Test func configGlossary() throws {
+        let json = #"{"config": "/p/config.toml", "values": {"asr.backend": "whisper_mlx", "asr.glossary": ["Mango", "Нью-Йорк", "8Wave"], "watch.auto_record": true, "app.min_width": 300}, "editable": ["asr.backend", "asr.glossary"], "limits": {"glossary_max_terms": 60, "glossary_max_term_len": 40, "glossary_max_chars": 600}}"#
+        let snap = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(json.utf8))
+        #expect(snap.strings("asr.glossary") == ["Mango", "Нью-Йорк", "8Wave"] && snap.string("asr.backend") == "whisper_mlx")
+        #expect(snap.strings("asr.backend").isEmpty && snap.strings("нет").isEmpty)
+        #expect(snap.limit("glossary_max_terms", default: 1) == 60 && snap.limit("нет", default: 7) == 7)
+        // старый движок без limits — окно всё равно открывается
+        let old = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(#"{"config": "/p", "values": {}, "editable": []}"#.utf8))
+        #expect(old.limits == nil && old.limit("glossary_max_terms", default: 60) == 60)
+    }
+
+    @Test func rawRetentionCaption() {
+        #expect(RawRetention.caption(days: 0).hasPrefix("Срок хранения не задан"))
+        #expect(RawRetention.caption(days: 7).hasPrefix("Сырые дорожки удаляются сами через 7 дней после готовой стенограммы"))
+        #expect(RawRetention.caption(days: 1).contains("через 1 день") && RawRetention.caption(days: 3).contains("через 3 дня"))
+        #expect(RawRetention.caption(days: 11).contains("11 дней") && RawRetention.caption(days: 21).contains("21 день"))
+    }
+
+    @Test func replacementsEdit() throws {
+        // настоящий вывод `meetscribe config get` (сокращён)
+        let json = #"{"config": "/p/config.toml", "values": {"asr.glossary": ["8Wave"], "asr.replacements": [{"to": "8Wave", "from": ["эйт-вейв", "эйтвэйв"]}, {"to": "апельсин", "from": ["апельсын"]}]}, "editable": ["asr.replacements"], "limits": {"replacements_max_rules": 100, "replacements_max_variants": 20, "replacements_max_len": 40}}"#
+        let snap = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(json.utf8))
+        let list = Replacements.parse(snap.values["asr.replacements"])
+        #expect(list == [Replacement(to: "8Wave", from: ["эйт-вейв", "эйтвэйв"]), Replacement(to: "апельсин", from: ["апельсын"])])
+        #expect(list[0].fromText == "эйт-вейв, эйтвэйв" && Replacements.parse(nil).isEmpty && Replacements.parse(snap.values["asr.glossary"]).isEmpty)
+        func add(_ v: String, _ to: String, rules: Int = 100, variants: Int = 20) -> Result<[Replacement], ReplacementError> {
+            Replacements.adding(variants: v, to: to, list: list, maxRules: rules, maxVariants: variants, maxLength: 40)
+        }
+        #expect(try add(" пеликан,  пиликан ; ", " Pelican ").get().last == Replacement(to: "Pelican", from: ["пеликан", "пиликан"]))
+        // то же правильное написание — варианты добавляются к нему, повторы пропускаются
+        #expect(try add("Эйт вейв, эйвейв", "8Wave").get() == [Replacement(to: "8Wave", from: ["эйт-вейв", "эйтвэйв", "эйвейв"]), list[1]])
+        #expect(add("эйтвэйв", "8Wave") == .failure(.duplicate))
+        #expect(add("", "8Wave") == .failure(.noVariants) && add("эйвейв", "  ") == .failure(.noTarget))
+        #expect(add("Апельсын", "продавец") == .failure(.taken("Апельсын", "апельсин")))
+        #expect(add("сэллер", "Апельсин") == .failure(.caseClash("апельсин")))
+        #expect(add("Papaya", "Papaya") == .failure(.sameAsTarget("Papaya")))
+        #expect(add(String(repeating: "я", count: 41), "X") == .failure(.tooLong(String(repeating: "я", count: 41), 40)))
+        #expect(add("папайя", "Papaya", rules: 2) == .failure(.tooManyRules(2)) && add("эйвейв", "8Wave", variants: 2) == .failure(.tooManyVariants(2)))
+        #expect(Replacements.removing("8Wave", from: list) == [list[1]] && Replacements.removing("нет", from: list) == list)
+        #expect(ReplacementError.taken("апельсын", "апельсин").text == "«апельсын» уже заменяется на «апельсин».")
+        // то, что уйдёт движку
+        let sent = Replacements.json(list)
+        #expect(sent == #"[{"from":["эйт-вейв","эйтвэйв"],"to":"8Wave"},{"from":["апельсын"],"to":"апельсин"}]"# && Replacements.json([]) == "[]")
+    }
+
+    @Test func glossaryEdit() throws {
+        let list = ["Mango", "Melon"]
+        #expect(try Glossary.adding("  Нью   Йорк ", to: list, maxTerms: 60, maxLength: 40).get() == ["Mango", "Melon", "Нью Йорк"])
+        #expect(Glossary.adding("melon", to: list, maxTerms: 60, maxLength: 40) == .failure(.duplicate("melon")))
+        #expect(Glossary.adding("   ", to: list, maxTerms: 60, maxLength: 40) == .failure(.empty))
+        #expect(Glossary.adding(String(repeating: "я", count: 41), to: list, maxTerms: 60, maxLength: 40) == .failure(.tooLong(40)))
+        #expect(Glossary.adding("UFO", to: list, maxTerms: 2, maxLength: 40) == .failure(.tooMany(2)))
+        #expect(Glossary.removing("Melon", from: list) == ["Mango"] && Glossary.removing("нет", from: list) == list)
+        #expect(GlossaryError.duplicate("melon").text == "«melon» уже есть в списке.")
+        // то, что уйдёт движку: настоящий JSON, кириллица и кавычки целы
+        let sent = Glossary.json(["Нью-Йорк", "Кавычка \"тут\"", "а/б"])
+        let back = try JSONDecoder().decode([String].self, from: Data(sent.utf8))
+        #expect(back == ["Нью-Йорк", "Кавычка \"тут\"", "а/б"] && sent.contains("Нью-Йорк") && Glossary.json([]) == "[]")
+    }
+}
