@@ -10,7 +10,7 @@
   discard    — «не записывать эту встречу»: остановить и убрать сессию в корзину.
 После stop/discard автозапись придерживается, пока окно этой встречи не закроется.
 
-Зависание захвата: audiorec жив, но файл хотя бы одной дорожки перестал расти (`[watch] hang_after_s`).
+Зависание захвата: рекордер жив, но файл хотя бы одной дорожки перестал расти (`[watch] hang_after_s`).
 Такая запись молча теряет встречу, поэтому Watcher останавливает рекордер, сохраняет записанную часть
 как обычную сессию и сразу начинает новую. Склейки частей нет: у встречи будет две стенограммы.
 """
@@ -235,7 +235,7 @@ class Watcher:
         self._sizes, self._grew_at = {}, {}
         self.started_at = self.wall().astimezone().isoformat(timespec="seconds")
         self._clear_problem("recorder")
-        # pid рекордера нужен, чтобы после аварии движка найти и остановить осиротевший audiorec (daemon.recover)
+        # pid рекордера нужен, чтобы после аварии движка найти и остановить осиротевший рекордер (daemon.recover)
         write_status(self.session_dir, "recording", "идёт запись",
                      recorder_pid=getattr(getattr(self.recorder, "proc", None), "pid", None))
         self.log(f"запись началась: {name}" + (" (вручную)" if manual else ""))
@@ -294,7 +294,7 @@ class Watcher:
             self._restarts = 0
         self.log(f"рекордер неожиданно завершился (код {rc})")
         self._finish(f"рекордер завершился с кодом {rc}", now)
-        self.notify("meetscribe: запись прервалась", f"audiorec завершился с кодом {rc}")
+        self.notify("meetscribe: запись прервалась", f"рекордер завершился с кодом {rc}")
         self.event("recorder_crashed", {"session": name, "rc": rc})
         if present and self._restarts < self.MAX_RESTARTS:
             self._restarts += 1

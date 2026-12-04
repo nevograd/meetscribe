@@ -217,7 +217,7 @@ def test_cli_voices_list_json_rename_remove(cfg, capsys):
 # ---- реестр моделей -----------------------------------------------------------------------------
 
 def _put(cache: Path, repo: str, files: dict[str, int], rev: str = "abc123") -> Path:
-    """Кладёт в подставной кэш Hugging Face снимок репозитория: blobs + ссылки из snapshots, как настоящий."""
+    """Кладёт в подставной кэш моделей снимок репозитория: blobs + ссылки из snapshots, как настоящий."""
     base = cache / ("models--" + repo.replace("/", "--"))
     (base / "blobs").mkdir(parents=True, exist_ok=True)
     snap = base / "snapshots" / rev

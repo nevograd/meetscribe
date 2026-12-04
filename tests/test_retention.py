@@ -116,7 +116,7 @@ def test_engine_sweeps_expired_raw_tracks_on_start(cfg):
     conf = cfg.root / "config.toml"
     conf.write_text(conf.read_text(encoding="utf-8").replace('owner_name = "Созвон"', 'owner_name = "НетТакогоПриложения"')
                     .replace("[watch]\n", "[watch]\npoll_s = 0.2\nauto_process = false\n")
-                    + '[recorder]\nbinary = "definitely-missing-audiorec"\n[output]\nraw_keep_days = 7\n', encoding="utf-8")
+                    + '[recorder]\nbinary = "definitely-missing-recorder"\n[output]\nraw_keep_days = 7\n', encoding="utf-8")
     rec = cfg.recordings_dir
     shift = (datetime.now().astimezone() - NOW).days          # session() считает дни от NOW, движок — от настоящего сейчас
     old = session(rec, "2026-11-01_1000", 8 - shift)

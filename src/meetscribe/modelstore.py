@@ -1,6 +1,6 @@
 """Модели распознавания: какие есть, скачаны ли, сколько весят, скачивание с прогрессом, отметка «проверена».
 
-Чтение состояния (list_models) — только стандартная библиотека: оно смотрит в кэш Hugging Face на диске и в
+Чтение состояния (list_models) — только стандартная библиотека: оно смотрит в кэш моделей на диске и в
 сеть не ходит. Сеть нужна только download(): скачиваются веса модели, наружу ничего не отправляется.
 """
 from __future__ import annotations
@@ -52,20 +52,20 @@ MODELS: tuple[ModelSpec, ...] = (
         id="whisper_mlx", title="Whisper large-v3-turbo",
         repos=(Repo("mlx-community/whisper-large-v3-turbo", ("config.json", "weights.safetensors")),),
         size_mb=1614, package="mlx_whisper", extra="whisper", uses_glossary=True,
-        note="OpenAI, MLX. Многоязычная, учитывает список терминов.",
+        note="MLX. Многоязычная, учитывает список терминов.",
     ),
     ModelSpec(
         id="parakeet", title="Parakeet TDT v3",
         repos=(Repo("mlx-community/parakeet-tdt-0.6b-v3", ("config.json", "model.safetensors")),),
         size_mb=2509, package="parakeet_mlx", extra="parakeet", uses_glossary=False,
-        note="NVIDIA, MLX. 25 европейских языков, список терминов не использует.",
+        note="MLX. 25 европейских языков, список терминов не использует.",
     ),
     ModelSpec(
         id="gigaam", title="GigaAM v3 (e2e, с пунктуацией)",
         repos=(Repo("istupakov/gigaam-v3-onnx", GIGAAM_FILES, GIGAAM_FILES + ("v3_e2e_rnnt.yaml",)),
                Repo("istupakov/silero-vad-onnx", ("silero_vad.onnx",), ("silero_vad.onnx", "config.json"))),
         size_mb=895, package="onnx_asr", extra="gigaam", uses_glossary=False,
-        note="Сбер, ONNX на процессоре. Только русский, список терминов не использует.",
+        note="ONNX на процессоре. Только русский, список терминов не использует.",
     ),
 )
 
@@ -85,7 +85,7 @@ def model_ids() -> list[str]:
     return [m.id for m in MODELS]
 
 
-# -- кэш Hugging Face на диске ----------------------------------------------------------------
+# -- кэш моделей на диске ----------------------------------------------------------------
 
 def hub_cache_dir() -> Path:
     if os.environ.get("HF_HUB_CACHE"):
@@ -142,7 +142,7 @@ def _blob_bytes(repo: str, cache: Path, skip: set[Path] = frozenset()) -> int:
 def _drop_stale(repo: str, cache: Path, older_s: float = STALE_INCOMPLETE_S) -> set[Path]:
     """Убирает брошенные недокачанные файлы и возвращает те, что остались (возможно, их качает другой процесс).
 
-    huggingface_hub 2.x качает каждый файл во временный `<хеш>.<случайное>.incomplete` и докачивать его
+    Библиотека скачивания (2.x) качает каждый файл во временный `<хеш>.<случайное>.incomplete` и докачивать его
     после перезапуска не умеет: если процесс убили, файл остаётся мусором на сотни мегабайт.
     """
     left = set()
@@ -234,7 +234,7 @@ def _remote_bytes(repo: Repo) -> int:
 def download(spec: ModelSpec, on_progress: Callable[[int, int], None] = lambda done, total: None,
              poll_s: float = 0.5, cache: Path | None = None,
              fetch: Callable[[Repo], None] | None = None, remote_bytes: Callable[[Repo], int] | None = None) -> int:
-    """Скачивает веса модели в кэш Hugging Face. Возвращает размер на диске.
+    """Скачивает веса модели в кэш моделей на диске. Возвращает размер на диске.
 
     Прогресс считаем по росту файлов в кэше, а не по внутренним счётчикам библиотеки: так он не зависит
     от её версии и продолжает с места обрыва, если скачивание прервали.
@@ -257,7 +257,7 @@ def download(spec: ModelSpec, on_progress: Callable[[int, int], None] = lambda d
     try:
         total = have + sum(remote_bytes(r) for r in todo)
     except Exception as e:  # noqa: BLE001
-        raise ModelError(f"не удалось узнать размер {spec.title} на Hugging Face: {type(e).__name__}: {e}") from e
+        raise ModelError(f"не удалось узнать размер {spec.title} в каталоге моделей: {type(e).__name__}: {e}") from e
     foreign = {r.repo: _drop_stale(r.repo, cache) for r in todo}      # чужие недокачанные файлы в счёт не идут
 
     error: list[BaseException] = []

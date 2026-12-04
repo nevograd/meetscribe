@@ -43,7 +43,7 @@ def test_empty_words_and_segments_without_words():
 def test_usable_embedding():
     assert usable_embedding([0.1, -0.2, 0.0])
     assert not usable_embedding([])
-    assert not usable_embedding([0.0, 0.0, 0.0])          # pyannote дополняет нулями «лишних» спикеров
+    assert not usable_embedding([0.0, 0.0, 0.0])          # библиотека диаризации дополняет нулями «лишних» спикеров
     assert not usable_embedding([0.1, math.nan, 0.2])
     assert not usable_embedding([0.1, math.inf, 0.2])
 
@@ -59,7 +59,7 @@ def test_doctor_optional_module_does_not_fail(cfg, monkeypatch, capsys):
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/" + name)
     monkeypatch.setattr(importlib.util, "find_spec",
                         lambda name, *a: None if name == "parakeet_mlx" else (real_find_spec("json")))
-    monkeypatch.setattr(diarize, "hf_token", lambda: "x")
+    monkeypatch.setattr(diarize, "model_token", lambda: "x")
 
     class _Mps:
         @staticmethod

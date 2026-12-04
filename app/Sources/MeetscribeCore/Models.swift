@@ -168,7 +168,7 @@ public struct EngineConfig: Equatable, Sendable {
     }
 
     /// Окружение дочернего процесса. У приложения, запущенного из Finder, в PATH нет Homebrew,
-    /// а движку нужны ffmpeg и audiorec.
+    /// а движку нужны конвертер звука и рекордер.
     public func environment(base: [String: String]) -> [String: String] {
         var env = base
         let extra = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]

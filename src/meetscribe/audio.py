@@ -1,4 +1,4 @@
-"""Вызовы ffmpeg/ffprobe."""
+"""Работа со звуком: вызовы внешнего конвертера."""
 from __future__ import annotations
 
 import re

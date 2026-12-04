@@ -117,7 +117,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// Просим разрешения сразу и от имени приложения: движок и audiorec работают как его дочерние
+    /// Просим разрешения сразу и от имени приложения: движок и рекордер работают как его дочерние
     /// процессы, и macOS спрашивает с того приложения, которое их запустило.
     private func requestPermissions() {
         if !CGPreflightScreenCaptureAccess() {

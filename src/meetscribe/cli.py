@@ -32,8 +32,8 @@ def cmd_doctor(cfg: Config, args) -> int:
         tag = "OK" if good else ("--" if optional else "НЕТ")
         print(f"[{tag}] {what}" + (f" — {hint}" if not good and hint else ""))
 
-    line(shutil.which("ffmpeg") is not None, "ffmpeg", "brew install ffmpeg")
-    line(shutil.which(cfg.recorder.binary) is not None, cfg.recorder.binary, "brew install pmoust/audiorec/audiorec")
+    line(shutil.which("ffmpeg") is not None, "конвертер звука", "brew install ffmpeg")
+    line(shutil.which(cfg.recorder.binary) is not None, "рекордер", "brew install pmoust/audiorec/audiorec")
     line(bool(cfg.app.owner_name), "[app] owner_name задан", "имя приложения для встреч — в config.local.toml (см. meetscribe windows)")
     line(bool(cfg.app.bundle_id), "[app] bundle_id задан", "в config.local.toml; узнать: osascript -e 'id of app \"<имя приложения>\"'")
     # Пакет выбранной модели распознавания обязателен, остальных — нет (их можно выбрать в настройках позже).
@@ -54,8 +54,8 @@ def cmd_doctor(cfg: Config, args) -> int:
              f"meetscribe models download {spec.id} (или скачается сама при первой обработке)", optional=True)
     except modelstore.ModelError as e:
         line(False, f"[asr] backend = {cfg.asr.backend!r}", str(e))
-    from .diarize import hf_token
-    line(hf_token() is not None, "токен Hugging Face", "hf auth login (и принять условия модели pyannote)")
+    from .diarize import model_token
+    line(model_token() is not None, "токен для скачивания моделей", "hf auth login (и принять условия модели диаризации)")
     try:
         import torch  # type: ignore
         line(torch.backends.mps.is_available(), "torch + MPS")
