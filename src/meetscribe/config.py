@@ -47,7 +47,7 @@ class WatchCfg:
     auto_record: bool = True
     auto_process: bool = True
     level_check_after_s: float = 45.0
-    # захват завис: файл дорожки не растёт столько секунд при живом audiorec — запись перезапускается; 0 — не следить
+    # захват завис: файл дорожки не растёт столько секунд при живом рекордере — запись перезапускается; 0 — не следить
     hang_after_s: float = 15.0
     defer_processing_while_recording: bool = True
 

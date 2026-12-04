@@ -1,4 +1,4 @@
-"""Обёртка над audiorec: запись микрофона и звука приложения раздельными дорожками."""
+"""Обёртка над рекордером: запись микрофона и звука приложения раздельными дорожками."""
 from __future__ import annotations
 
 import os
@@ -29,7 +29,7 @@ def build_command(cfg: Config, out_dir: Path, session_name: str) -> list[str]:
     return cmd
 
 
-class AudiorecRecorder:
+class Recorder:
     def __init__(self, cfg: Config, startup_check_s: float = 2.0, dir_wait_s: float = 5.0):
         self.cfg = cfg
         self.startup_check_s = startup_check_s
@@ -69,13 +69,13 @@ class AudiorecRecorder:
         deadline = time.monotonic() + self.dir_wait_s
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                raise RecorderError(f"audiorec завершился сразу (код {self.proc.returncode}): {self._tail()}")
+                raise RecorderError(f"рекордер завершился сразу (код {self.proc.returncode}): {self._tail()}")
             if self.session_dir.exists():
                 break
             time.sleep(0.1)
         time.sleep(self.startup_check_s)
         if self.proc.poll() is not None:
-            raise RecorderError(f"audiorec завершился сразу (код {self.proc.returncode}): {self._tail()}")
+            raise RecorderError(f"рекордер завершился сразу (код {self.proc.returncode}): {self._tail()}")
         return self.session_dir
 
     def _tail(self, n: int = 400) -> str:
@@ -89,7 +89,7 @@ class AudiorecRecorder:
         if p is None:
             return None
         if p.poll() is None:
-            # SIGINT — обычная остановка (audiorec дописывает заголовки и manifest.json). Зависшему процессу
+            # SIGINT — обычная остановка (рекордер дописывает заголовки и manifest.json). Зависшему процессу
             # Watcher даёт короткий timeout: тогда и SIGTERM ждём не дольше, и быстрее доходим до SIGKILL.
             for sig, wait in ((signal.SIGINT, timeout), (signal.SIGTERM, min(5.0, timeout)), (signal.SIGKILL, 5.0)):
                 try:

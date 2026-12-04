@@ -1,6 +1,6 @@
-"""Диаризация (pyannote community-1) и отпечатки голосов спикеров.
+"""Диаризация (модель community-1) и отпечатки голосов спикеров.
 
-СТАТУС (04.12.2026, pyannote.audio 4.2.0, Mac M2): диаризация запущена на синтетике и на реальной записи звонка,
+СТАТУС (04.12.2026, библиотека диаризации 4.2.0, Mac M2): диаризация запущена на синтетике и на реальной записи звонка,
 код ниже заработал без правок. Подтверждено: результат — DiarizeOutput с полями speaker_diarization,
 exclusive_speaker_diarization и speaker_embeddings (256 чисел, строки в порядке labels()); отпечатки пайплайна
 совпадают с _embed_fallback (косинус 0,99), то есть оба пути дают совместимые векторы. По исходникам «лишние»
@@ -8,8 +8,8 @@ exclusive_speaker_diarization и speaker_embeddings (256 чисел, строк�
 device="mps" работает, cpu в разы медленнее. Скорость на MPS — 3,5–8x реального времени (10 мин за 169 с),
 90% времени — шаг embeddings; embedding_batch_size менять бесполезно (проверено). На часовой записи не замерялось.
 Без принятых условий модели from_pretrained бросает GatedRepoError, а не возвращает None.
-НЕ ПЕЧАТАТЬ параметры пайплайна (pipe.embedding, pipe.plda и т. п.): pyannote хранит в них токен HF.
-Аудио загружается через soundfile и передаётся тензором, чтобы не зависеть от torchcodec/ffmpeg-библиотек.
+НЕ ПЕЧАТАТЬ параметры пайплайна (pipe.embedding, pipe.plda и т. п.): библиотека хранит в них токен доступа.
+Аудио загружается через soundfile и передаётся тензором, чтобы не зависеть от torchcodec и системных библиотек кодеков.
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ class DiarizationResult:
     speech_s: dict[str, float]             # метка спикера -> секунд речи
 
 
-def hf_token() -> str | None:
+def model_token() -> str | None:
     tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN")
     if tok:
         return tok
@@ -42,7 +42,7 @@ def hf_token() -> str | None:
 def usable_embedding(vec: list[float]) -> bool:
     """Отпечаток годится для сравнения и записи в базу: не пустой, без NaN/inf и не нулевой.
 
-    pyannote дополняет speaker_embeddings нулевыми строками, когда кластеров меньше, чем
+    Библиотека диаризации дополняет speaker_embeddings нулевыми строками, когда кластеров меньше, чем
     спикеров в разметке; у коротких спикеров бывают NaN. Такой вектор в voices.json испортил бы
     центроид человека, а NaN ещё и ломает JSON.
     """
@@ -56,7 +56,7 @@ def speech_seconds(turns: list[Turn]) -> dict[str, float]:
     return out
 
 
-class PyannoteDiarizer:
+class Diarizer:
     def __init__(self, cfg: DiarCfg):
         self.cfg = cfg
         self._pipe = None
@@ -68,15 +68,15 @@ class PyannoteDiarizer:
         import torch  # type: ignore
         from pyannote.audio import Pipeline  # type: ignore
 
-        token = hf_token()
+        token = model_token()
         if not token:
-            raise RuntimeError("нет токена Hugging Face: выполните `hf auth login` или задайте HF_TOKEN")
+            raise RuntimeError("нет токена для скачивания моделей: выполните `hf auth login` или задайте HF_TOKEN")
         try:
             pipe = Pipeline.from_pretrained(self.cfg.model, token=token)
-        except TypeError:  # pyannote 3.x
+        except TypeError:  # 3-я версия библиотеки
             pipe = Pipeline.from_pretrained(self.cfg.model, use_auth_token=token)
         if pipe is None:
-            raise RuntimeError(f"не удалось загрузить {self.cfg.model}: примите условия на странице модели в Hugging Face")
+            raise RuntimeError(f"не удалось загрузить {self.cfg.model}: примите условия на странице модели")
         device = self.cfg.device
         if device == "mps" and not torch.backends.mps.is_available():
             device = "cpu"
@@ -125,9 +125,9 @@ class PyannoteDiarizer:
         torch = self._torch
         from pyannote.audio.pipelines.speaker_verification import PretrainedSpeakerEmbedding  # type: ignore
 
-        # У pyannote Pipeline нет .parameters() (это не nn.Module), зато есть .device.
+        # У Pipeline нет .parameters() (это не nn.Module), зато есть .device.
         device = getattr(self._pipe, "device", None) or torch.device("cpu")
-        model = PretrainedSpeakerEmbedding("pyannote/wespeaker-voxceleb-resnet34-LM", device=device, token=hf_token())
+        model = PretrainedSpeakerEmbedding("pyannote/wespeaker-voxceleb-resnet34-LM", device=device, token=model_token())
         wf, sr = audio["waveform"], audio["sample_rate"]
         by_spk: dict[str, list[Turn]] = {}
         for t in turns:

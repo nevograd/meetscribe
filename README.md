@@ -10,11 +10,11 @@
 
 ## Быстрый старт (Mac, Apple Silicon)
 ```bash
-brew install uv ffmpeg pkgconf pmoust/audiorec/audiorec    # pkgconf нужен для сборки audiorec
+brew install uv ffmpeg pkgconf pmoust/audiorec/audiorec    # pkgconf нужен для сборки рекордера
 export UV_PROJECT_ENVIRONMENT="$HOME/.local/share/meetscribe-venv"   # окружение вне iCloud-папки Documents
 git clone https://github.com/nevograd/meetscribe.git && cd meetscribe
 uv sync --extra mac --extra whisper --extra parakeet --extra gigaam --extra diar --extra dev
-hf auth login        # токен Hugging Face; принять условия на странице pyannote/speaker-diarization-community-1
+hf auth login        # токен для скачивания моделей; принять условия на странице модели pyannote/speaker-diarization-community-1
 cp config.local.example.toml config.local.toml    # и вписать своё приложение для встреч: [app] owner_name, bundle_id
 uv run meetscribe doctor
 ```

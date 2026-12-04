@@ -52,8 +52,8 @@ class Pipeline:
     @property
     def diarizer(self):
         if self._diarizer is None:
-            from .diarize import PyannoteDiarizer
-            self._diarizer = PyannoteDiarizer(self.cfg.diarization)
+            from .diarize import Diarizer
+            self._diarizer = Diarizer(self.cfg.diarization)
         return self._diarizer
 
     # ------------------------------------------------------------------

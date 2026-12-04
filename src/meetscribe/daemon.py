@@ -27,7 +27,7 @@ from .config import Config
 from .control import Control
 from .jobs import JobRunner
 from .levels import session_levels, track_sizes
-from .recorder import AudiorecRecorder
+from .recorder import Recorder
 from .status import pending_sessions, read_status, write_status
 from .util import move_to_trash, now_iso, write_json_atomic
 from .watcher import Watcher
@@ -115,7 +115,7 @@ def recover(rec_dir: Path, log: Callable[[str], None], is_recorder: Callable[[in
     """Чинит сессии, оставшиеся в «recording»/«running» после аварийной остановки движка.
 
     Вызывается при старте, когда блокировка уже наша: значит, никто другой их сейчас не пишет и не
-    обрабатывает. Осиротевший audiorec (движок убили, а рекордер в своей сессии выжил) останавливаем
+    обрабатывает. Осиротевший рекордер (движок убили, а рекордер в своей сессии выжил) останавливаем
     так же, как обычно, — SIGINT, чтобы он дописал файлы. Сессии возвращаются в «recorded» и попадают
     в обычную очередь обработки; сами записи не трогаем.
     """
@@ -157,7 +157,7 @@ def run(cfg: Config, status_json: bool = False) -> int:
 
     recover(rec_dir, rep.log, lambda pid: _is_recorder(pid, cfg.recorder.binary))
     control = Control(rec_dir)
-    recorder = AudiorecRecorder(cfg)
+    recorder = Recorder(cfg)
     watcher = Watcher(
         cfg, list_windows, recorder,
         notify=(lambda t, m: None) if status_json else notify.send,   # в режиме оболочки уведомляет она

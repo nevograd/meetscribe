@@ -56,7 +56,7 @@ public struct Notice: Equatable, Sendable {
                           body: "Встреча не записана; файлы убраны в Корзину.", session: session)
         case "recorder_crashed":
             return Notice(kind: .error, title: "Запись прервалась",
-                          body: "audiorec завершился с кодом \(d["rc"]?.int.map(String.init) ?? "?").", session: session)
+                          body: "Рекордер завершился с кодом \(d["rc"]?.int.map(String.init) ?? "?").", session: session)
         case "recorder_hung":
             let restarted = d["restarted"]?.bool == true
             return Notice(kind: .error, title: restarted ? "Запись перезапущена" : "Запись прервалась",

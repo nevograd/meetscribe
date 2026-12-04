@@ -286,7 +286,7 @@ def _raw_wav(path, fmt_tag, bits, channels, payload, data_size=0):
 def test_peak_db(tmp_path):
     make_wav(tmp_path / "sine.wav", 1.0)
     make_wav(tmp_path / "silent.wav", 1.0, silent=True)
-    assert -25 < peak_db(tmp_path / "sine.wav") < -10          # синус ffmpeg — 1/8 шкалы
+    assert -25 < peak_db(tmp_path / "sine.wav") < -10          # синус из генератора — 1/8 шкалы
     assert peak_db(tmp_path / "silent.wav") == -120.0
     assert peak_db(tmp_path / "нет.wav") is None
     (tmp_path / "junk.wav").write_bytes(b"not a wav at all")
@@ -295,7 +295,7 @@ def test_peak_db(tmp_path):
     _raw_wav(tmp_path / "dither.wav", 1, 16, 1, struct.pack("<8h", 0, 1, -1, 0, 1, 0, -1, 0))
     assert peak_db(tmp_path / "dither.wav") <= MIC_SILENCE_DB   # 1 младший разряд = −90,3 дБ: «мёртвый» микрофон
     _raw_wav(tmp_path / "f32.wav", 3, 32, 2, struct.pack("<6f", 0.0, 0.0, 0.5, -0.5, 0.1, 0.1))
-    assert peak_db(tmp_path / "f32.wav") == -6.0                # float32 стерео, как system.wav у audiorec
+    assert peak_db(tmp_path / "f32.wav") == -6.0                # float32 стерео, как system.wav у рекордера
     _raw_wav(tmp_path / "empty.wav", 1, 16, 1, b"")
     assert peak_db(tmp_path / "empty.wav") == -120.0
 
@@ -430,7 +430,7 @@ def test_clips_fall_back_to_mp3_when_raw_deleted(tmp_path):
 
 CONFIG = '''# Конфиг
 [paths]
-recordings = "../recordings"          # сюда audiorec пишет сессии
+recordings = "../recordings"          # сюда рекордер пишет сессии
 voices     = "../voices/voices.json"
 
 [app]
@@ -459,7 +459,7 @@ def test_config_set_keeps_comments_and_other_lines(tmp_path):
     set_value(p, "watch.auto_record", False)          # ключа в файле не было — добавляется в секцию
     text = p.read_text(encoding="utf-8")
     assert 'delete_raw    = true                  # удалять сырые дорожки' in text
-    assert 'recordings = "/Users/x/Записи встреч"          # сюда audiorec пишет сессии' in text
+    assert 'recordings = "/Users/x/Записи встреч"          # сюда рекордер пишет сессии' in text
     assert '[watch]\nauto_record = false\nauto_process      = true               # сразу транскрибировать' in text
     assert 'glossary = ["Mango", "Melon",\n            "8Wave"]' in text and text.startswith("# Конфиг\n")
     snap = snapshot(p)
@@ -537,7 +537,7 @@ def test_watch_status_json_process(cfg):
     conf = cfg.root / "config.toml"
     conf.write_text(conf.read_text(encoding="utf-8").replace('owner_name = "Созвон"', 'owner_name = "НетТакогоПриложения"')
                     .replace("[watch]\n", "[watch]\npoll_s = 0.2\n")
-                    + '[recorder]\nbinary = "definitely-missing-audiorec"\n', encoding="utf-8")
+                    + '[recorder]\nbinary = "definitely-missing-recorder"\n', encoding="utf-8")
     cmd = [sys.executable, "-m", "meetscribe", "--config", str(conf), "watch", "--status-json"]
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
@@ -602,9 +602,9 @@ def test_recover_requeues_interrupted_sessions(tmp_path):
     finally:
         if orphan.poll() is None:
             orphan.kill()
-    assert _is_recorder(os.getpid(), "audiorec") is False
+    assert _is_recorder(os.getpid(), "no-such-recorder") is False
     assert _is_recorder(os.getpid(), sys.executable) in (True, False)      # имя интерпретатора зависит от окружения
-    assert _is_recorder(2 ** 22 + 12345, "audiorec") is False
+    assert _is_recorder(2 ** 22 + 12345, "no-such-recorder") is False
 
 
 def test_recording_status_keeps_recorder_pid(cfg):

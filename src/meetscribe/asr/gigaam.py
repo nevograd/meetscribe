@@ -1,4 +1,4 @@
-"""GigaAM v3 e2e (Сбер) через onnx-asr: русская модель, текст сразу с пунктуацией и заглавными буквами.
+"""GigaAM v3 e2e через onnx-asr: русская модель, текст сразу с пунктуацией и заглавными буквами.
 
 Берём ONNX-версию (`istupakov/gigaam-v3-onnx`, вариант e2e_rnnt): ей не нужны ни torch, ни код из
 репозитория модели — только onnxruntime. Считается на процессоре.
@@ -86,7 +86,7 @@ class GigaAM:
         if self._model is None:
             import onnx_asr  # type: ignore
 
-            # onnx-asr сначала ищет файлы в кэше Hugging Face и в сеть идёт, только если их там нет.
+            # onnx-asr сначала ищет файлы в кэше моделей и в сеть идёт, только если их там нет.
             asr = onnx_asr.load_model(MODEL, providers=PROVIDERS)
             vad = onnx_asr.load_vad("silero", providers=PROVIDERS)
             self._model = asr.with_vad(vad, max_speech_duration_s=MAX_SEGMENT_S).with_timestamps()
