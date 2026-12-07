@@ -48,7 +48,7 @@ def test_personal_lists_are_written_to_the_local_file_only(tmp_path):
     p = tmp_path / "config.toml"
     p.write_text(MAIN, encoding="utf-8")
     local = tmp_path / "config.local.toml"
-    assert LOCAL_KEYS == {"asr.glossary", "asr.replacements", "speakers.self_name"}
+    assert LOCAL_KEYS == {"asr.glossary", "asr.replacements", "speakers.self_name", "paths.recordings"}
     assert target_file(p, "asr.glossary") == local and target_file(p, "asr.backend") == p
 
     set_value(p, "asr.glossary", ["Papaya", "апельсин"])                            # личного файла ещё нет — создаётся
@@ -63,6 +63,10 @@ def test_personal_lists_are_written_to_the_local_file_only(tmp_path):
     assert '    { to = "Papaya", from = ["папая", "папайо"] },\n' in local.read_text(encoding="utf-8")
     set_value(p, "asr.glossary", [])                                            # пустой список — тоже личный: общий не «всплывает»
     assert load_config(p).asr.glossary == [] and "glossary = []" in local.read_text(encoding="utf-8")
+
+    set_value(p, "paths.recordings", str(tmp_path / "мои записи"))              # путь с именем пользователя — тоже личный
+    assert p.read_text(encoding="utf-8") == MAIN and "мои записи" in local.read_text(encoding="utf-8")
+    assert load_config(p).recordings_dir == (tmp_path / "мои записи").resolve()
 
     set_value(p, "asr.backend", "parakeet")                                     # обычный ключ — в общий файл
     assert 'backend = "parakeet"' in p.read_text(encoding="utf-8") and "backend" not in local.read_text(encoding="utf-8")

@@ -17,7 +17,7 @@ from meetscribe.clips import ClipError, make_clips
 from meetscribe.cli import main
 from meetscribe.config_edit import ConfigEditError, parse_value, set_value, snapshot
 from meetscribe.control import FOREVER, Control, end_of_day
-from meetscribe.daemon import HEARTBEAT_S, STATE_FILE, Reporter
+from meetscribe.daemon import HEARTBEAT_S, STATE_FILE, Reporter, run
 from meetscribe.jobs import JobRunner
 from meetscribe.levels import MIC_SILENCE_DB, peak_db, session_levels
 from meetscribe.status import read_status, sessions, write_status
@@ -456,11 +456,13 @@ def test_config_set_keeps_comments_and_other_lines(tmp_path):
     p.write_text(CONFIG, encoding="utf-8")
     set_value(p, "output.delete_raw", True)
     set_value(p, "speakers.self_name", 'Женя "Ж" #1')
-    set_value(p, "paths.recordings", "/Users/x/Записи встреч")
+    rec = tmp_path / "Записи встреч"
+    set_value(p, "paths.recordings", str(rec))        # путь к папке — личное: уходит в config.local.toml
     set_value(p, "watch.auto_record", False)          # ключа в файле не было — добавляется в секцию
     text = p.read_text(encoding="utf-8")
     assert 'delete_raw    = true                  # удалять сырые дорожки' in text
-    assert 'recordings = "/Users/x/Записи встреч"          # сюда рекордер пишет сессии' in text
+    assert 'recordings = "../recordings"          # сюда рекордер пишет сессии' in text
+    assert f'[paths]\nrecordings = "{rec}"\n' in (tmp_path / "config.local.toml").read_text(encoding="utf-8") and rec.is_dir()
     assert '[watch]\nauto_record = false\nauto_process      = true               # сразу транскрибировать' in text
     assert 'glossary = ["Mango", "Melon",\n            "8Wave"]' in text and text.startswith("# Конфиг\n")
     snap = snapshot(p)
@@ -469,7 +471,7 @@ def test_config_set_keeps_comments_and_other_lines(tmp_path):
     assert v["watch.auto_record"] is False and v["watch.auto_process"] is True
     assert v["apps"][0]["bundle_id"] == "com.example.calls" and "apps.calls.bundle_id" not in snap["editable"]
     assert "apps.calls.enabled" in snap["editable"] and v["apps"][0]["enabled"] is True
-    assert v["recordings_dir"] == "/Users/x/Записи встреч"
+    assert v["recordings_dir"] == str(rec.resolve()) and v["paths.recordings"] == str(rec)
 
 
 def test_config_set_rejects_readonly_and_bad_values(tmp_path):
@@ -617,6 +619,29 @@ def test_recording_status_keeps_recorder_pid(cfg):
     e.wins = [win()]
     e.tick(2)
     assert read_status(cfg.recordings_dir / "2026-12-04_1100")["recorder_pid"] == 4242
+
+
+def test_unwritable_recordings_dir_is_rejected_and_reported(tmp_path, capsys):
+    """Папку, в которую нельзя писать, настройки не принимают; а если она всё же вписана руками,
+    движок не падает с трассировкой, а сообщает, что делать."""
+    p = tmp_path / "config.toml"
+    p.write_text(CONFIG, encoding="utf-8")
+    (tmp_path / "file.txt").write_text("не папка", encoding="utf-8")
+    bad = tmp_path / "file.txt" / "recordings"
+    with pytest.raises(ConfigEditError, match="нельзя писать"):
+        set_value(p, "paths.recordings", str(bad))
+    assert p.read_text(encoding="utf-8") == CONFIG and not (tmp_path / "config.local.toml").exists()
+    assert main(["--config", str(p), "config", "set", "paths.recordings", str(bad)]) != 0
+    capsys.readouterr()
+
+    (tmp_path / "config.local.toml").write_text(f'[paths]\nrecordings = "{bad}"\n', encoding="utf-8")
+    from meetscribe.config import load_config
+
+    assert run(load_config(p), status_json=True) == 1
+    out = capsys.readouterr()
+    last = json.loads(out.out.strip().splitlines()[-1])
+    assert last["event"] == "fatal" and last["data"] == {"code": "recordings_dir"} and last["state"] == "error"
+    assert "нельзя писать" in last["message"] and "Traceback" not in out.err
 
 
 def test_control_command_can_target_a_session(tmp_path):
