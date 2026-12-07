@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from pathlib import Path
 
 try:
@@ -116,7 +117,8 @@ EDITABLE: dict[str, tuple[type, object]] = {
 # Термины и словарь замен у каждого свои, self_name — имя владельца: их место в личном файле
 # config.local.toml, которого нет в git. Запись этих ключей всегда идёт туда, даже если в config.toml
 # осталось старое значение.
-LOCAL_KEYS = frozenset({"asr.glossary", "asr.replacements", "speakers.self_name"})
+# Папка записей — тоже личное: путь к ней содержит имя пользователя, а config.toml лежит в git.
+LOCAL_KEYS = frozenset({"asr.glossary", "asr.replacements", "speakers.self_name", "paths.recordings"})
 LOCAL_HEADER = ("# Личные настройки этого Mac: перекрывают config.toml по ключам. В git не попадают (.gitignore).\n"
                 "# Термины и словарь замен правятся в настройках приложения, раздел «Термины». Образец — config.local.example.toml.\n")
 _JSON_EXAMPLE = {"asr.replacements": '[{"to": "8Wave", "from": ["эйт-вейв", "эйтвэйв"]}]'}
@@ -287,9 +289,24 @@ def migrate_app_section(path: Path) -> bool:
     return True
 
 
+def check_recordings_dir(path: Path, value: str) -> Path:
+    """Папка записей должна создаваться и принимать файлы: в недоступную движок не может даже запуститься."""
+    target = (Path(path).resolve().parent / value).resolve()        # так же её читает Config.recordings_dir
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target, prefix=".meetscribe-check-"):
+            pass
+    except OSError as e:
+        raise ConfigEditError(f"paths.recordings: в папку {target} нельзя писать ({e.strerror or e}) — "
+                              "выберите другую") from e
+    return target
+
+
 def set_value(path: Path, dotted: str, value) -> None:
     """Меняет section.key настроек. path — основной config.toml; личные ключи уходят в config.local.toml."""
-    validate(dotted, value)
+    value = validate(dotted, value)
+    if dotted == "paths.recordings":
+        check_recordings_dir(path, value)
     m = APP_ENABLED.fullmatch(dotted)
     if m:
         from .config import load_config

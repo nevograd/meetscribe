@@ -145,9 +145,16 @@ def recover(rec_dir: Path, log: Callable[[str], None], is_recorder: Callable[[in
 
 def run(cfg: Config, status_json: bool = False) -> int:
     rec_dir = cfg.recordings_dir
-    rec_dir.mkdir(parents=True, exist_ok=True)
     rep = Reporter(rec_dir, status_json)
-    lock = _acquire_lock(rec_dir)
+    try:
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        lock = _acquire_lock(rec_dir)
+    except OSError as e:
+        msg = f"в папку записей нельзя писать: {rec_dir} ({e.strerror or e}) — выберите другую в настройках"
+        rep.log(msg)
+        rep._emit({"state": "error", "session": None, "since": None, "progress": None, "message": msg,
+                   "event": "fatal", "data": {"code": "recordings_dir"}})
+        return 1
     if lock is None:
         msg = "meetscribe watch уже запущен для этой папки записей — второй экземпляр не нужен"
         rep.log(msg)
