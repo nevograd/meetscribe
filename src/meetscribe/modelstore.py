@@ -8,6 +8,7 @@ from __future__ import annotations
 import fnmatch
 import importlib.util
 import os
+import shutil
 import threading
 import time
 from dataclasses import dataclass
@@ -70,15 +71,28 @@ MODELS: tuple[ModelSpec, ...] = (
 )
 
 
+# Языковая модель для итогов встречи (minutes_local.py) — не модель распознавания: в [asr] backend её не выбрать,
+# в списке моделей распознавания её нет. Скачивается той же командой `meetscribe models download summary_local`.
+SUMMARY_MODEL = ModelSpec(
+    id="summary_local", title="Qwen3.5 9B",
+    repos=(Repo("mlx-community/Qwen3.5-9B-4bit",
+                ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+                 "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")),),
+    size_mb=5977, package="mlx_lm", extra="summary", uses_glossary=False,
+    note="MLX. Работает на этом Mac: текст встречи никуда не уходит.",
+)
+ALL_MODELS: tuple[ModelSpec, ...] = MODELS + (SUMMARY_MODEL,)
+
+
 class ModelError(Exception):
     pass
 
 
 def get_spec(model_id: str) -> ModelSpec:
-    for spec in MODELS:
+    for spec in ALL_MODELS:
         if spec.id == model_id:
             return spec
-    raise ModelError(f"неизвестная модель {model_id!r}. Есть: {', '.join(m.id for m in MODELS)}")
+    raise ModelError(f"неизвестная модель {model_id!r}. Есть: {', '.join(m.id for m in ALL_MODELS)}")
 
 
 def model_ids() -> list[str]:
@@ -160,7 +174,7 @@ def _drop_stale(repo: str, cache: Path, older_s: float = STALE_INCOMPLETE_S) -> 
 def local_snapshot(repo: str, cache: Path | None = None) -> Path | None:
     """Папка скачанной модели в кэше (по имени репозитория) или None, если она не скачана целиком."""
     cache = cache or hub_cache_dir()
-    for spec in MODELS:
+    for spec in ALL_MODELS:
         for r in spec.repos:
             if r.repo == repo:
                 return _complete_snapshot(r, cache)
@@ -170,6 +184,72 @@ def local_snapshot(repo: str, cache: Path | None = None) -> Path | None:
 def is_downloaded(spec: ModelSpec, cache: Path | None = None) -> bool:
     cache = cache or hub_cache_dir()
     return all(_complete_snapshot(r, cache) is not None for r in spec.repos)
+
+
+# -- удаление скачанной модели --------------------------------------------------------------------
+
+def _shared_blobs(repo_dir: Path, cache: Path) -> set[Path]:
+    """Файлы в общей папке <кэш>/blobs, на которые ссылается этот репозиторий (так кладёт часть файлов библиотека)."""
+    shared = (cache / "blobs").resolve()
+    out: set[Path] = set()
+    try:
+        entries = list((repo_dir / "blobs").iterdir())
+    except OSError:
+        return out
+    for p in entries:
+        if p.is_symlink():
+            target = p.resolve()
+            if target.is_file() and shared in target.parents:
+                out.add(target)
+    return out
+
+
+def _tree_bytes(root: Path) -> int:
+    total = 0
+    for dirpath, _dirs, files in os.walk(root):
+        for f in files:
+            p = Path(dirpath) / f
+            try:
+                if not p.is_symlink():                  # ссылки снимка ведут в blobs — их не считаем дважды
+                    total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def remove(spec: ModelSpec, cache: Path | None = None) -> int:
+    """Удаляет скачанные файлы модели из кэша на диске; возвращает, сколько байт освободилось.
+
+    Трогает только папки репозиториев этой модели внутри кэша (и её файлы в общей папке blobs, если на них не
+    ссылается другой репозиторий). Скачать модель заново можно в любой момент.
+    """
+    cache = cache or hub_cache_dir()
+    others = {r.repo for m in ALL_MODELS if m.id != spec.id for r in m.repos}
+    freed = 0
+    for r in spec.repos:
+        d = _repo_dir(r.repo, cache)
+        if r.repo in others or d.is_symlink() or not d.is_dir():
+            continue
+        shared = _shared_blobs(d, cache)
+        size = _tree_bytes(d)
+        try:
+            shutil.rmtree(d)
+        except OSError as e:
+            raise ModelError(f"не удалось удалить {spec.title}: {e.strerror or e}") from e
+        freed += size
+        shutil.rmtree(cache / ".locks" / d.name, ignore_errors=True)       # пустые файлы блокировок скачивания
+        if shared:
+            still_used: set[Path] = set()
+            for other in cache.glob("models--*"):
+                still_used |= _shared_blobs(other, cache)
+            for target in shared - still_used:
+                try:
+                    size = target.stat().st_size
+                    target.unlink()
+                    freed += size
+                except OSError:
+                    pass
+    return freed
 
 
 # -- отметка «проверена» ------------------------------------------------------------------------
@@ -216,6 +296,65 @@ def model_status(spec: ModelSpec, selected: str, checks: dict, cache: Path | Non
 def list_models(selected: str, state_path: Path, cache: Path | None = None) -> list[dict]:
     checks = load_checks(state_path)
     return [model_status(m, selected, checks, cache) for m in MODELS]
+
+
+# Что уходит наружу при каждом способе и что для него нужно — подписи в настройках приложения.
+SERVICE_NOTES = {
+    "openai": "Текст стенограммы отправляется на серверы OpenAI; звук и голоса остаются на этом Mac. Нужны интернет "
+              "и ключ API с оплатой по счёту (подписка ChatGPT его не заменяет).",
+    "deepseek": "Текст стенограммы отправляется на серверы DeepSeek (по её правилам данные обрабатываются и хранятся "
+                "в Китае); звук и голоса остаются на этом Mac. Нужны интернет и ключ API с пополненным счётом.",
+}
+
+
+def summary_status(enabled: bool, backend: str, program: dict, services: dict | None = None,
+                   cache: Path | None = None) -> dict:
+    """Кто пишет итоги встречи и готов ли каждый способ — для раздела «Итоги встречи» в настройках.
+
+    program  — что известно о внешней программе: {"found", "path", "binary", "model"};
+    services — о внешних службах (minutes.services_status): по имени способа {"title", "model", "base_url",
+               "has_key", "key_source", "key_env", "problem"}. Самих ключей здесь нет.
+    У каждого способа: kind (program | api | local) и connection — что можно настроить в окне.
+    """
+    from .config import SummaryCfg
+
+    defaults = SummaryCfg()
+    local = model_status(SUMMARY_MODEL, SUMMARY_MODEL.id if backend == "local" else "", {}, cache)
+    out = [
+        {"id": "claude", "kind": "program", "title": "Claude", "selected": backend == "claude",
+         "ready": bool(program.get("found")),
+         "note": "Текст стенограммы отправляется на серверы Claude; звук и голоса остаются на этом Mac. "
+                 "Нужны интернет и вход в программу claude.",
+         "detail": (f"программа найдена: {program.get('path')}" if program.get("found") else
+                    f"программа «{program.get('binary')}» не найдена — установите её и войдите в неё в Терминале"),
+         "model": None,
+         "connection": {"model": program.get("model", defaults.claude_model), "model_default": defaults.claude_model,
+                        "model_hint": "sonnet, opus, haiku; пусто — модель, выбранная в самой программе"}},
+    ]
+    for name, info in (services or {}).items():
+        if info["problem"]:
+            detail = info["problem"]
+        elif not info["model"]:
+            detail = "не задана модель"
+        elif info["key_source"] == "keychain":
+            detail = "ключ API сохранён в связке ключей macOS"
+        elif info["key_source"] == "env":
+            detail = f"ключ API взят из переменной окружения {info['key_env']}"
+        else:
+            detail = "нет ключа API — откройте «Подключение» и введите его"
+        out.append({
+            "id": name, "kind": "api", "title": info["title"], "selected": backend == name,
+            "ready": bool(info["has_key"] and info["model"] and not info["problem"]),
+            "note": SERVICE_NOTES.get(name, "Текст стенограммы отправляется на серверы службы."),
+            "detail": detail, "model": None,
+            "connection": {"model": info["model"], "model_default": getattr(defaults, f"{name}_model"),
+                           "model_hint": "имя модели, как оно пишется в запросах к службе",
+                           "base_url": info["base_url"], "base_url_default": getattr(defaults, f"{name}_base_url"),
+                           "has_key": bool(info["has_key"]), "key_source": info["key_source"]}})
+    out.append({"id": "local", "kind": "local", "title": f"Модель на этом Mac — {SUMMARY_MODEL.title}",
+                "selected": backend == "local", "ready": local["downloaded"] and local["installed"],
+                "note": SUMMARY_MODEL.note, "detail": "", "model": local, "connection": None})
+    return {"enabled": enabled, "backend": backend, "backends": out}
 
 
 # -- скачивание --------------------------------------------------------------------------------

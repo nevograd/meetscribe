@@ -296,6 +296,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             control(["resume"])
         case .who(let session):
             windows.showWho(session: session)
+        case .summarize(let session, let force):
+            // Итоги пишет движок в своей очереди: здесь только заявка (файл в папке встречи).
+            log.line("заявка на итоги встречи \(session)" + (force ? " (заново)" : ""))
+            EngineCLI.async(engine, ["summary", session, "--request"] + (force ? ["--force"] : [])) { [weak self] out in
+                if out.code != 0 {
+                    self?.log.line("заявка на итоги не принята: \(out.failure)")
+                    self?.notifier.post(Notice(kind: .error, title: "Итоги встречи: заявка не принята", body: out.failure))
+                }
+                self?.refreshSessions()
+            }
         case .open(let path):
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
         case .reveal(let path):
@@ -352,7 +362,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             control(["discard", "--session", session])
         case Notifier.whoAction:
             if let session { windows.showWho(session: session) }
-        case Notifier.txtAction:
+        case Notifier.txtAction, Notifier.summaryAction:
             if let txt { NSWorkspace.shared.open(URL(fileURLWithPath: txt)) }
         case Notifier.logAction:
             perform(.log)
@@ -364,6 +374,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else if let txt {
                     NSWorkspace.shared.open(URL(fileURLWithPath: txt))
                 }
+            case .summaryReady:
+                if let txt { NSWorkspace.shared.open(URL(fileURLWithPath: txt)) }
             case .error:
                 perform(.log)
             case .micSilent, .systemSilent:

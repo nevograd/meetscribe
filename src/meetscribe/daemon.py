@@ -7,8 +7,10 @@
 
 — при каждой смене состояния и раз в HEARTBEAT_S секунд. У строки-события есть ещё "event" и "data"
 (recording_started, recording_stopped, mic_silent, system_silent, levels_ok, processing_started,
-processing_done, processing_failed, recorder_crashed, error, error_cleared, started). Журнал для людей
-в этом режиме пишется в stderr. Последнее состояние всегда лежит в recordings/.daemon.json.
+processing_done, processing_failed, summary_started, summary_done, summary_failed, recorder_crashed, error,
+error_cleared, started). Пока пишутся итоги встречи, состояние тоже «processing», а в строке есть
+"job": "summary". Журнал для людей в этом режиме пишется в stderr. Последнее состояние всегда лежит
+в recordings/.daemon.json.
 """
 from __future__ import annotations
 
@@ -22,14 +24,14 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import notify, retention
+from . import minutes, notify, retention
 from .config import Config
 from .control import Control
-from .jobs import JobRunner
+from .jobs import JobRunner, summary_cmd
 from .levels import session_levels, track_sizes
 from .recorder import Recorder
-from .status import pending_sessions, read_status, write_status
-from .util import move_to_trash, now_iso, write_json_atomic
+from .status import SUMMARY_MARKER, SUMMARY_STATE, pending_sessions, read_status, summary_path, write_status
+from .util import move_to_trash, now_iso, read_json, write_json_atomic
 from .watcher import Watcher
 from .windows import list_windows, screen_capture_allowed
 
@@ -143,6 +145,23 @@ def recover(rec_dir: Path, log: Callable[[str], None], is_recorder: Callable[[in
     return fixed
 
 
+def summary_finished(sd: Path, rc: int) -> tuple[str, dict] | None:
+    """Процесс `meetscribe summary` завершился: событие для оболочки или None, если писать было нечего."""
+    st = read_json(sd / SUMMARY_STATE, {}) or {}
+    if rc == 0 and st.get("state") == "done" and summary_path(sd).exists():
+        return "summary_done", {"session": sd.name, "md": str(summary_path(sd)),
+                                "backend": st.get("backend"), "model": st.get("model")}
+    if rc == minutes.EXIT_NOTHING:                  # итоги уже есть или встреча пуста — не событие
+        return None
+    if st.get("state") != "error" or (sd / SUMMARY_MARKER).exists():
+        # процесс умер, не записав исход (не хватило памяти, не прочитались настройки): заявка на месте,
+        # а в файле состояния — «пишутся» или исход прошлой попытки
+        st = minutes.set_state(sd, "error", f"работа над итогами прервалась (код {rc})")
+    # заявку снимаем при любом сбое, иначе она запускалась бы снова и снова, раз в 10 секунд
+    (sd / SUMMARY_MARKER).unlink(missing_ok=True)
+    return "summary_failed", {"session": sd.name, "message": st.get("message") or f"код {rc}"}
+
+
 def run(cfg: Config, status_json: bool = False) -> int:
     rec_dir = cfg.recordings_dir
     rep = Reporter(rec_dir, status_json)
@@ -174,6 +193,9 @@ def run(cfg: Config, status_json: bool = False) -> int:
         track_sizes=track_sizes,
     )
     jobs = JobRunner(log=rep.log, stdout=sys.stderr if status_json else None)
+    # Итоги встречи пишет свой процесс, по одному и не одновременно с обработкой: заявки — файлы в папках сессий.
+    summaries = JobRunner(summary_cmd, log=rep.log, stdout=sys.stderr if status_json else None,
+                          what=("итоги встречи", "работа над итогами"))
 
     def snapshot() -> dict:
         base = {"paused_until": control.paused_until(), "auto_record": cfg.watch.auto_record}
@@ -184,6 +206,10 @@ def run(cfg: Config, status_json: bool = False) -> int:
             st = read_status(jobs.current)
             return {"state": "processing", "session": jobs.current.name, "since": jobs.started_at,
                     "progress": st.get("progress"), "message": st.get("message") or "идёт обработка", **base}
+        if summaries.current is not None:
+            st = read_json(summaries.current / SUMMARY_STATE, {}) or {}
+            return {"state": "processing", "session": summaries.current.name, "since": summaries.started_at,
+                    "progress": None, "message": st.get("message") or "пишу итоги", "job": "summary", **base}
         if watcher.problem:
             return {"state": "error", "session": None, "since": None, "progress": None,
                     "message": watcher.problem, **base}
@@ -248,19 +274,31 @@ def run(cfg: Config, status_json: bool = False) -> int:
                         st = read_status(sd)
                     rep.event("processing_failed", {"session": sd.name, "message": st.get("message") or f"код {rc}"})
 
+            summaries.busy()
+            fin = summaries.take_finished()
+            if fin is not None:
+                outcome = summary_finished(*fin)
+                if outcome is not None:
+                    rep.event(*outcome)
+
             now = time.monotonic()
             if now - last_scan >= 10.0:
                 last_scan = now
                 blocked = cfg.watch.defer_processing_while_recording and watcher.recording
-                if not blocked and not jobs.busy():
+                if not blocked and not jobs.busy() and not summaries.busy():
                     exclude = {watcher.current_session} if watcher.current_session else set()
                     pend = pending_sessions(rec_dir, cfg.watch.auto_process, exclude)
                     if pend:
                         jobs.start(pend[0])
                         rep.event("processing_started", {"session": pend[0].name})
+                    else:                               # сначала стенограммы, потом итоги
+                        want = minutes.pending(rec_dir, exclude)
+                        if want:
+                            summaries.start(want[0])
+                            rep.event("summary_started", {"session": want[0].name})
                 # срок хранения сырых дорожек — раз в час и только в простое
                 if cfg.output.raw_keep_days > 0 and now - last_sweep >= RETENTION_EVERY_S \
-                        and not watcher.recording and not jobs.busy():
+                        and not watcher.recording and not jobs.busy() and not summaries.busy():
                     last_sweep = now
                     try:
                         retention.sweep(rec_dir, cfg.output.raw_keep_days, log=rep.log)
@@ -273,6 +311,7 @@ def run(cfg: Config, status_json: bool = False) -> int:
     finally:
         watcher.shutdown()
         jobs.terminate()
+        summaries.terminate()            # заявка остаётся в папке сессии — итоги допишутся после перезапуска
         rep.status(force=True)
         lock.close()
     return 0

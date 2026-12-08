@@ -67,6 +67,38 @@ def _check_backend(dotted: str, value) -> str:
     return value
 
 
+SUMMARY_BACKENDS = ("claude", "openai", "deepseek", "local")   # те же, что в minutes.BACKENDS (сверяет тест)
+MODEL_NAME = re.compile(r"[A-Za-z0-9._:/@\[\]-]{1,100}")      # имя модели у службы: без пробелов и кавычек
+
+
+def _check_summary_backend(dotted: str, value) -> str:
+    value = _check_text(dotted, value)
+    if value not in SUMMARY_BACKENDS:
+        raise ConfigEditError(f"{dotted}: неизвестный способ {value!r}. Можно: {', '.join(SUMMARY_BACKENDS)}")
+    return value
+
+
+def _check_model_name(dotted: str, value) -> str:
+    if not isinstance(value, str):
+        raise ConfigEditError(f"{dotted}: ожидается строка")
+    value = value.strip()
+    if not value and dotted == "summary.claude_model":      # пусто — модель, выбранная в самой программе
+        return ""
+    if not MODEL_NAME.fullmatch(value):
+        raise ConfigEditError(f"{dotted}: имя модели — латинские буквы, цифры и знаки ._:/@[]- без пробелов, "
+                              "до 100 знаков")
+    return value
+
+
+def _check_base_url(dotted: str, value) -> str:
+    from .minutes import MinutesError, base_url
+
+    try:
+        return base_url(_check_text(dotted, value))
+    except MinutesError as e:
+        raise ConfigEditError(f"{dotted}: {e}") from e
+
+
 def _check_glossary(dotted: str, value) -> list[str]:
     if not isinstance(value, list):
         raise ConfigEditError(f"{dotted}: ожидается список терминов")
@@ -113,12 +145,24 @@ EDITABLE: dict[str, tuple[type, object]] = {
     "asr.backend": (str, _check_backend),
     "asr.glossary": (list, _check_glossary),
     "asr.replacements": (list, _check_replacements),
+    "summary.enabled": (bool, _check_bool),
+    "summary.backend": (str, _check_summary_backend),
+    "summary.claude_model": (str, _check_model_name),
+    "summary.openai_model": (str, _check_model_name),
+    "summary.openai_base_url": (str, _check_base_url),
+    "summary.deepseek_model": (str, _check_model_name),
+    "summary.deepseek_base_url": (str, _check_base_url),
 }
 # Термины и словарь замен у каждого свои, self_name — имя владельца: их место в личном файле
 # config.local.toml, которого нет в git. Запись этих ключей всегда идёт туда, даже если в config.toml
 # осталось старое значение.
 # Папка записей — тоже личное: путь к ней содержит имя пользователя, а config.toml лежит в git.
-LOCAL_KEYS = frozenset({"asr.glossary", "asr.replacements", "speakers.self_name", "paths.recordings"})
+# Итоги встречи — выбор владельца этого Mac (в том числе — отдавать ли текст встреч внешней программе или
+# службе и по какому адресу): в общем файле они выключены, включение, способ и подключение записываются в личный.
+LOCAL_KEYS = frozenset({"asr.glossary", "asr.replacements", "speakers.self_name", "paths.recordings",
+                        "summary.enabled", "summary.backend", "summary.claude_model",
+                        "summary.openai_model", "summary.openai_base_url",
+                        "summary.deepseek_model", "summary.deepseek_base_url"})
 LOCAL_HEADER = ("# Личные настройки этого Mac: перекрывают config.toml по ключам. В git не попадают (.gitignore).\n"
                 "# Термины и словарь замен правятся в настройках приложения, раздел «Термины». Образец — config.local.example.toml.\n")
 _JSON_EXAMPLE = {"asr.replacements": '[{"to": "8Wave", "from": ["эйт-вейв", "эйтвэйв"]}]'}

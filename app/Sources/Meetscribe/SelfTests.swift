@@ -8,8 +8,11 @@ import MeetscribeCore
 @MainActor func selftestDownload(_ id: String, cancelAfter: TimeInterval?) -> Int32 {
     let engine = EngineConfig.resolve(env: ProcessInfo.processInfo.environment, info: Bundle.main.infoDictionary ?? [:],
                                       home: FileManager.default.homeDirectoryForCurrentUser.path)
-    guard let list = EngineCLI.run(engine, ["models", "list", "--json"]).decode(ModelList.self),
-          let model = list.models.first(where: { $0.id == id }) else {
+    // Модель распознавания или модель, которая пишет итоги (она приходит в разделе summary того же ответа).
+    func find(_ list: ModelList) -> AsrModel? {
+        list.models.first { $0.id == id } ?? list.summary?.backends.compactMap(\.model).first { $0.id == id }
+    }
+    guard let list = EngineCLI.run(engine, ["models", "list", "--json"]).decode(ModelList.self), let model = find(list) else {
         print("нет модели \(id)")
         return 2
     }
@@ -35,7 +38,7 @@ import MeetscribeCore
         if downloads.activeID == nil && downloads.error != nil { break }
     }
     print("итог: \(downloads.note ?? downloads.error ?? "нет сообщения")")
-    if let after = EngineCLI.run(engine, ["models", "list", "--json"]).decode(ModelList.self)?.models.first(where: { $0.id == id }) {
+    if let after = EngineCLI.run(engine, ["models", "list", "--json"]).decode(ModelList.self).flatMap(find) {
         print("после: \(after.sizeText)")
     }
     return downloads.error == nil ? 0 : 1
@@ -87,6 +90,118 @@ import MeetscribeCore
         check(appEnabled(app.key) == was && m.apps.count == (m.snapshot?.apps.count ?? -1), "возвращён на \(was), приложений в списке \(m.apps.count)")
     } else {
         print("  пропуск: в настройках нет приложения с заданными именем и bundle ID")
+    }
+
+    print("итоги встречи:")
+    func summaryNow() -> SummaryInfo? { EngineCLI.run(engine, ["models", "list", "--json"]).decode(ModelList.self)?.summary }
+    if let s0 = m.summary {
+        check(s0.backends.map(\.id) == ["claude", "openai", "deepseek", "local"] && s0.backends.filter(\.selected).count == 1,
+              "способов \(s0.backends.count), выбран \(s0.backend), включены: \(s0.enabled)")
+        m.setSummaryEnabled(!s0.enabled)
+        _ = wait("выключатель итогов", { summaryNow()?.enabled == !s0.enabled && m.summaryNote != nil })
+        check(m.summary?.enabled == !s0.enabled && m.summaryError == nil, "«писать итоги после каждой встречи» переключён на \(!s0.enabled)")
+        m.setSummaryEnabled(s0.enabled)
+        _ = wait("возврат выключателя итогов", { summaryNow()?.enabled == s0.enabled && m.summary?.enabled == s0.enabled })
+        check(summaryNow()?.enabled == s0.enabled, "возвращён на \(s0.enabled)")
+        if let other = s0.backends.first(where: { !$0.selected && $0.ready }) {
+            m.chooseSummary(other)
+            _ = wait("выбор способа", { summaryNow()?.backend == other.id && m.summary?.backend == other.id })
+            check(m.summary?.backends.first { $0.selected }?.id == other.id && m.summaryNote?.contains(other.title) == true,
+                  "выбран способ \(other.id)")
+            if let back = m.summary?.backends.first(where: { $0.id == s0.backend }), back.ready {
+                m.chooseSummary(back)
+            } else {
+                // прежний способ не готов (модель не скачана): кнопка начала бы скачивание — возвращаем командой
+                _ = EngineCLI.run(engine, ["config", "set", "summary.backend", s0.backend])
+                m.loadModels()
+            }
+            _ = wait("возврат способа", { summaryNow()?.backend == s0.backend && m.summary?.backend == s0.backend })
+            check(summaryNow()?.backend == s0.backend && downloads.activeID == nil, "возвращён способ \(s0.backend)")
+        } else {
+            print("  пропуск: второй способ не готов (нет программы или не скачана модель)")
+        }
+        let ghost = SummaryBackend(id: "claude", title: "Нет программы", detail: "программа не найдена")
+        m.chooseSummary(ghost)
+        check(m.summaryError?.contains("программа не найдена") == true && summaryNow()?.backend == s0.backend,
+              "неготовый способ не выбирается")
+
+        // Подключение службы: ключ, модель, адрес, проверка. Только на подставной службе и подставной связке
+        // ключей (tests/fake_service.py, tests/fake_security.py) — настоящих ключей и служб самопроверка не трогает.
+        let env = ProcessInfo.processInfo.environment
+        func service() -> SummaryBackend? { summaryNow()?.backends.first { $0.id == "openai" } }
+        if let url = env["MEETSCRIBE_SELFTEST_SERVICE"], env["MEETSCRIBE_SECURITY"] != nil, let svc = service() {
+            check(svc.isService && !svc.ready && svc.buttonTitle == "Подключить…" && svc.connection?.hasKey == false,
+                  "служба без ключа не готова, кнопка — «Подключить…»")
+            m.chooseSummary(svc)
+            check(m.summaryOpen == svc.id && m.summaryError?.contains("нет ключа") == true && summaryNow()?.backend == s0.backend
+                  && m.summaryModelText == svc.connection?.model && m.summaryURLText == svc.connection?.baseURL,
+                  "нажатие раскрывает подключение с текущими моделью и адресом, способ не выбран")
+            m.summaryURLText = "http://example.com/v1"
+            m.saveConnection(svc, "base_url")
+            _ = wait("отказ адреса", { m.summaryError != nil })
+            check(m.summaryError?.contains("http://") == true && service()?.connection?.baseURL == svc.connection?.baseURL,
+                  "адрес без шифрования отклонён, прежний остался")
+            m.summaryURLText = url + "/"
+            m.saveConnection(svc, "base_url")
+            _ = wait("запись адреса", { service()?.connection?.baseURL == url && m.summaryNote != nil })
+            m.summaryModelText = " pelican-2 "
+            m.saveConnection(service() ?? svc, "model")
+            _ = wait("запись модели", { service()?.connection?.model == "pelican-2" && m.summary?.backends.first { $0.id == "openai" }?.connection?.model == "pelican-2" })
+            check(service()?.connection?.baseURL == url && service()?.connection?.model == "pelican-2" && m.summaryError == nil,
+                  "адрес и модель службы записаны")
+            m.summaryKey = "ключ с пробелом"
+            m.saveSummaryKey(svc)
+            _ = wait("отказ ключа", { !m.summaryBusy && m.summaryError != nil })
+            check(m.summaryError?.contains("не похож на ключ") == true && m.summaryError?.contains("пробелом") == false
+                  && service()?.ready == false, "негодный ключ отклонён, в сообщении его нет")
+            let key = env["MEETSCRIBE_SELFTEST_KEY"] ?? "sk-selftest-0123456789"
+            m.summaryKey = key
+            m.saveSummaryKey(svc)
+            _ = wait("запись ключа", { !m.summaryBusy && service()?.ready == true && m.summary?.backends.first { $0.id == "openai" }?.ready == true })
+            let ready = service()
+            check(ready?.ready == true && ready?.connection?.keySource == "keychain" && ready?.canForgetKey == true
+                  && m.summaryKey.isEmpty && ready?.buttonTitle == "Выбрать", "ключ сохранён в связке, поле очищено, способ готов")
+            if let ready {
+                m.checkSummary(ready)
+                _ = wait("проверка подключения", timeout: 90, { m.summaryChecking == nil && m.summaryChecks["openai"] != nil })
+                check(m.summaryChecks["openai"]?.ok == true && m.summaryChecks["openai"]?.text(title: ready.title).contains(key) == false,
+                      "проверка подключения: " + (m.summaryChecks["openai"]?.text(title: ready.title) ?? "нет ответа"))
+                m.chooseSummary(ready)
+                _ = wait("выбор службы", { summaryNow()?.backend == "openai" && m.summary?.backend == "openai" })
+                check(summaryNow()?.backend == "openai", "служба выбрана способом")
+                _ = EngineCLI.run(engine, ["config", "set", "summary.backend", s0.backend])
+                m.forgetSummaryKey(ready)
+                _ = wait("удаление ключа", { !m.summaryBusy && service()?.ready == false && m.summary?.backend == s0.backend })
+                check(service()?.connection?.hasKey == false && summaryNow()?.backend == s0.backend, "ключ убран, способ возвращён на \(s0.backend)")
+                m.checkSummary(service() ?? ready)
+                _ = wait("проверка без ключа", timeout: 90, { m.summaryChecking == nil && m.summaryChecks["openai"] != nil })
+                check(m.summaryChecks["openai"]?.ok == false && m.summaryChecks["openai"]?.message.contains("нет ключа") == true,
+                      "без ключа проверка отвечает «нет ключа»")
+            }
+        } else {
+            print("  пропуск подключения служб: нужны MEETSCRIBE_SELFTEST_SERVICE (подставная служба) и MEETSCRIBE_SECURITY (подставная связка)")
+        }
+
+        // Удаление локальной модели — только в черновом кэше моделей, настоящие 6 ГБ самопроверка не удаляет.
+        let cache = URL(fileURLWithPath: env["HF_HUB_CACHE"] ?? "/").resolvingSymlinksInPath().path
+        if env["HF_HUB_CACHE"] != nil, ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"].contains(where: { cache.hasPrefix($0) }) {
+            m.loadModels()
+            _ = wait("список моделей", { m.summary != nil })
+            if let onDisk = m.summaryModelOnDisk {
+                m.removeSummaryModel()
+                _ = wait("удаление модели", { !m.summaryBusy && summaryNow()?.backends.last?.model?.downloaded == false && m.summaryModelOnDisk == nil })
+                check(m.summaryNote?.contains("освободилось") == true && m.summaryError == nil && m.summaryModelOnDisk == nil,
+                      "модель \(onDisk.id) удалена из чернового кэша: \(m.summaryNote ?? "")")
+                m.removeSummaryModel()
+                check(!m.summaryBusy, "повторное удаление ничего не запускает")
+            } else {
+                print("  пропуск удаления: в черновом кэше нет модели для итогов")
+            }
+        } else {
+            print("  пропуск удаления модели: HF_HUB_CACHE должен указывать на черновой кэш во временной папке")
+        }
+    } else {
+        check(false, "движок не отдал настройки итогов")
     }
 
     print("термины:")

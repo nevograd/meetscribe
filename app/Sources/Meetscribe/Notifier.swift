@@ -8,6 +8,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static let discardAction = "meetscribe.discard"
     static let whoAction = "meetscribe.who"
     static let txtAction = "meetscribe.txt"
+    static let summaryAction = "meetscribe.summary"
     static let logAction = "meetscribe.log"
     private static let whoCategory = "transcriptWho"
 
@@ -28,10 +29,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let who = UNNotificationAction(identifier: Self.whoAction, title: "Кто это?", options: [.foreground])
         let txt = UNNotificationAction(identifier: Self.txtAction, title: "Открыть стенограмму", options: [.foreground])
         let openLog = UNNotificationAction(identifier: Self.logAction, title: "Открыть журнал", options: [.foreground])
+        let summary = UNNotificationAction(identifier: Self.summaryAction, title: "Открыть итоги", options: [.foreground])
         center.setNotificationCategories([
             UNNotificationCategory(identifier: Notice.Kind.recordingStarted.rawValue, actions: [discard], intentIdentifiers: []),
             UNNotificationCategory(identifier: Self.whoCategory, actions: [who, txt], intentIdentifiers: []),
             UNNotificationCategory(identifier: Notice.Kind.transcriptReady.rawValue, actions: [txt], intentIdentifiers: []),
+            UNNotificationCategory(identifier: Notice.Kind.summaryReady.rawValue, actions: [summary], intentIdentifiers: []),
             UNNotificationCategory(identifier: Notice.Kind.error.rawValue, actions: [openLog], intentIdentifiers: []),
         ])
         guard askPermission else { return }

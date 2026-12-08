@@ -109,6 +109,7 @@ import Testing
             "        Открыть запись (mp3)",
             "        Показать в Finder",
             "        Кто это?…",
+            "        Написать итоги",
             "    03.12.2026 15:30 — ждёт обработки",
             "        Показать в Finder",
             "Кто это?… (04.12.2026 14:26, не названо: 1)",
@@ -159,7 +160,8 @@ import Testing
         let items = MenuModel.build(status: EngineStatus(state: .idle), engineStopped: nil, sessions: many)
         let recent = items.first { $0.title == "Последние встречи" }
         #expect(recent?.children.count == 5)
-        #expect(recent?.children[0].children.last?.title == "Кто это?…")   // но послушать и подписать можно
+        #expect(recent?.children[0].children.contains { $0.title == "Кто это?…" } == true)   // но послушать и подписать можно
+        #expect(recent?.children[1].children.contains { $0.title == "Кто это?…" } == false)
         #expect(items.contains { $0.title == "Кто это?… (все названы)" })
     }
 }
@@ -242,6 +244,102 @@ import Testing
         #expect(Notice.from(started)?.body == "Идёт встреча. Приложение: Планёрка.")
         let plain = try JSONDecoder().decode(EngineStatus.self, from: Data(#"{"state": "recording", "event": "recording_started", "data": {"session": "s", "manual": true}}"#.utf8))
         #expect(Notice.from(plain)?.body == "Записываю по вашей команде.")
+    }
+
+    /// Итоги встречи в списке встреч: что показывает меню в каждом состоянии и какую заявку шлёт.
+    @Test func summaryInMenu() throws {
+        let json = #"[{"session": "2026-12-06_1000", "dir": "/r/a", "state": "done", "txt": "/t", "summary": "/r/a/a_итоги.md", "summary_state": "done", "summary_message": ""}, {"session": "2026-12-05_1000", "dir": "/r/b", "state": "done", "txt": "/t", "summary": null, "summary_state": null, "summary_message": ""}, {"session": "2026-12-04_1000", "dir": "/r/c", "state": "done", "txt": "/t", "summary": null, "summary_state": "queued"}, {"session": "2026-12-03_1000", "dir": "/r/d", "state": "done", "txt": "/t", "summary": null, "summary_state": "running", "summary_message": "пишу итоги"}, {"session": "2026-12-02_1000", "dir": "/r/e", "state": "done", "txt": "/t", "summary": null, "summary_state": "error", "summary_message": "программа «claude» не найдена"}, {"session": "2026-12-01_1000", "dir": "/r/f", "state": "recorded", "summary": null, "summary_state": null}]"#
+        let list = try JSONDecoder().decode([SessionInfo].self, from: Data(json.utf8))
+        #expect(list.map(\.summaryPath) == ["/r/a/a_итоги.md", nil, nil, nil, nil, nil])
+        let entries = list.map { MenuModel.sessionEntry($0).children }
+        func titles(_ i: Int) -> [String] { entries[i].flatMap { $0.dump() } }
+        #expect(titles(0) == ["Открыть стенограмму", "Открыть итоги", "Показать в Finder", "Написать итоги заново"])
+        #expect(entries[0][1].action == .open(path: "/r/a/a_итоги.md"))
+        #expect(entries[0].last?.action == .summarize(session: "2026-12-06_1000", force: true))
+        #expect(titles(1).last == "Написать итоги" && entries[1].last?.action == .summarize(session: "2026-12-05_1000", force: false))
+        #expect(titles(2).last == "Итоги в очереди…  (неактивен)" && titles(3).last == "Итоги пишутся…  (неактивен)")
+        #expect(Array(titles(4).suffix(2)) == ["Итоги не получились: программа «claude» не найдена  (неактивен)", "Написать итоги ещё раз"])
+        #expect(entries[4].last?.action == .summarize(session: "2026-12-02_1000", force: false))
+        #expect(titles(5) == ["Показать в Finder"])                       // без стенограммы итоги писать не из чего
+        // слишком короткая встреча: итогов нет и писать их не предлагаем; файл, написанный руками, открывается
+        var short = list[1]
+        short.summaryState = "skipped"
+        short.summaryMessage = "в стенограмме 10 слов — итоги писать не из чего"
+        #expect(MenuModel.sessionEntry(short).children.last?.dump() == ["Итогов нет: в стенограмме 10 слов — итоги писать не из чего  (неактивен)"])
+        // движок прежней версии полей не отдаёт — меню просто предлагает написать итоги
+        let old = try JSONDecoder().decode([SessionInfo].self, from: Data(#"[{"session": "s", "dir": "/r", "state": "done", "txt": "/t"}]"#.utf8))
+        #expect(old[0].summaryPath == nil && MenuModel.sessionEntry(old[0]).children.last?.title == "Написать итоги")
+    }
+
+    @Test func summaryNoticesAndStatusLine() throws {
+        func status(_ line: String) throws -> EngineStatus { try #require(EngineStatus.parse(line: line)) }
+        let done = try status(#"{"state": "idle", "event": "summary_done", "data": {"session": "2026-12-05_1000", "md": "/r/a/a_итоги.md", "backend": "local", "model": "m"}}"#)
+        let ready = try #require(Notice.from(done))
+        #expect(ready.kind == .summaryReady && ready.title == "Итоги встречи готовы" && ready.body == "Встреча 05.12.2026 10:00.")
+        #expect(ready.txt == "/r/a/a_итоги.md" && ready.session == "2026-12-05_1000")
+        let failed = try #require(Notice.from(try status(#"{"state": "idle", "event": "summary_failed", "data": {"session": "2026-12-05_1000", "message": "модель не скачана"}}"#)))
+        #expect(failed.kind == .error && failed.title == "Итоги встречи не получились" && failed.body == "05.12.2026 10:00: модель не скачана")
+        #expect(Notice.from(try status(#"{"state": "processing", "job": "summary", "event": "summary_started", "data": {"session": "s"}}"#)) == nil)
+        let writing = try status(#"{"state": "processing", "session": "2026-12-05_1000", "progress": null, "message": "пишу итоги", "job": "summary"}"#)
+        #expect(writing.job == "summary" && StatusPresenter.line(writing) == "Пишу итоги 2026-12-05_1000…")
+        let reading = try status(#"{"state": "processing", "session": "2026-12-05_1000", "message": "читаю стенограмму: часть 2 из 5", "job": "summary"}"#)
+        #expect(StatusPresenter.line(reading) == "Пишу итоги 2026-12-05_1000… (читаю стенограмму: часть 2 из 5)")
+        let usual = try status(#"{"state": "processing", "session": "2026-12-05_1000", "progress": 0.35, "message": "распознаю system"}"#)
+        #expect(usual.job == nil && StatusPresenter.line(usual) == "Обработка 2026-12-05_1000… 35%")
+    }
+
+    /// Раздел «Итоги встречи» в настройках: способы, их готовность, подписи кнопок и предупреждение.
+    @Test func summarySettings() throws {
+        let json = #"{"selected": "gigaam", "models": [], "summary": {"enabled": true, "backend": "local", "backends": [{"id": "claude", "title": "Claude", "selected": false, "ready": true, "note": "Текст стенограммы отправляется на серверы Claude.", "detail": "программа найдена: /usr/local/bin/claude", "model": null}, {"id": "local", "title": "Модель на этом Mac — Qwen3.5 9B", "selected": true, "ready": false, "note": "MLX.", "detail": "", "model": {"id": "summary_local", "title": "Qwen3.5 9B", "repo": "mlx-community/Qwen3.5-9B-4bit", "note": "MLX.", "uses_glossary": false, "selected": true, "installed": true, "install_hint": "uv sync --extra summary", "downloaded": false, "size_bytes": null, "expected_bytes": 5977000000, "verified": null, "last_check": null}}]}}"#
+        let s = try #require(try JSONDecoder().decode(ModelList.self, from: Data(json.utf8)).summary)
+        #expect(s.enabled && s.backend == "local" && s.backends.map(\.id) == ["claude", "local"])
+        let (claude, local) = (s.backends[0], s.backends[1])
+        #expect(claude.blocker == nil && claude.buttonTitle == "Выбрать" && claude.statusText == "программа найдена: /usr/local/bin/claude")
+        #expect(local.blocker == "модель не скачана" && local.buttonTitle == "Скачать" && local.statusText == "не скачана, ≈ 6,0 ГБ")
+        #expect(s.warning == "Сейчас итоги писаться не будут: модель не скачана.")
+        var ok = s
+        ok.backends[1].ready = true
+        ok.backends[1].model?.downloaded = true
+        ok.backends[1].model?.sizeBytes = 5_977_000_000
+        #expect(ok.warning == nil && ok.backends[1].buttonTitle == nil && ok.backends[1].statusText == "скачана, 6,0 ГБ")
+        var off = s
+        off.enabled = false
+        #expect(off.warning == nil)                                         // выключенные итоги ни о чём не предупреждают
+        var noPackage = s.backends[1]
+        noPackage.model?.installed = false
+        #expect(noPackage.blocker == "не установлен пакет Python: uv sync --extra summary")
+        let missing = SummaryBackend(id: "claude", title: "Claude", detail: "программа «claude» не найдена", selected: true)
+        #expect(missing.blocker == "программа «claude» не найдена" && missing.buttonTitle == nil)
+        #expect(SummaryBackend(id: "local", title: "x", selected: false, model: ok.backends[1].model).buttonTitle == "Выбрать")
+        // движок прежней версии раздела не отдаёт
+        #expect(try JSONDecoder().decode(ModelList.self, from: Data(Self.models.utf8)).summary == nil)
+    }
+
+    /// Подключение способов: служба без ключа, с ключом из связки и из окружения, ответы проверки и удаления модели.
+    @Test func summaryConnections() throws {
+        let json = #"{"enabled": true, "backend": "openai", "backends": [{"id": "claude", "kind": "program", "title": "Claude", "selected": false, "ready": true, "note": "", "detail": "программа найдена: /usr/local/bin/claude", "model": null, "connection": {"model": "sonnet", "model_default": "sonnet", "model_hint": "sonnet, opus, haiku"}}, {"id": "openai", "kind": "api", "title": "ChatGPT", "selected": true, "ready": false, "note": "Текст стенограммы отправляется на серверы службы.", "detail": "нет ключа API — откройте «Подключение» и введите его", "model": null, "connection": {"model": "pelican-2", "model_default": "pelican-2", "model_hint": "имя модели", "base_url": "https://api.example.com/v1", "base_url_default": "https://api.example.com/v1", "has_key": false, "key_source": null}}, {"id": "deepseek", "kind": "api", "title": "DeepSeek", "selected": false, "ready": true, "note": "", "detail": "ключ API взят из переменной окружения", "model": null, "connection": {"model": "mango-pro", "base_url": "https://api.example.org", "has_key": true, "key_source": "env"}}, {"id": "local", "kind": "local", "title": "Модель на этом Mac", "selected": false, "ready": true, "note": "", "detail": "", "model": null, "connection": null}]}"#
+        var s = try JSONDecoder().decode(SummaryInfo.self, from: Data(json.utf8))
+        let (claude, openai, deepseek, local) = (s.backends[0], s.backends[1], s.backends[2], s.backends[3])
+        #expect(!claude.isService && claude.connection?.model == "sonnet" && claude.connection?.baseURL == nil && claude.buttonTitle == "Выбрать")
+        #expect(claude.settingKey("model") == "summary.claude_model" && openai.settingKey("base_url") == "summary.openai_base_url")
+        // выбранная служба без ключа: кнопка ведёт в подключение, итоги писаться не будут
+        #expect(openai.isService && openai.buttonTitle == "Подключить…" && !openai.canForgetKey && openai.connection?.hasKey == false)
+        #expect(openai.blocker == "нет ключа API — откройте «Подключение» и введите его")
+        #expect(s.warning == "Сейчас итоги писаться не будут: нет ключа API — откройте «Подключение» и введите его.")
+        // ключ из переменной окружения окно убрать не может; ключ из связки — может
+        #expect(deepseek.ready && deepseek.buttonTitle == "Выбрать" && !deepseek.canForgetKey && deepseek.connection?.modelDefault == nil)
+        s.backends[1].ready = true
+        s.backends[1].connection?.hasKey = true
+        s.backends[1].connection?.keySource = "keychain"
+        #expect(s.backends[1].canForgetKey && s.backends[1].buttonTitle == nil && s.warning == nil)
+        #expect(local.connection == nil && !local.isService && !local.canForgetKey)
+
+        let ok = try JSONDecoder().decode(SummaryCheck.self, from: Data(#"{"backend": "openai", "ok": true, "model": "pelican-2-0801", "message": "отвечает за 2 с, модель pelican-2-0801"}"#.utf8))
+        #expect(ok.text(title: "ChatGPT") == "ChatGPT: отвечает за 2 с, модель pelican-2-0801")
+        let bad = try JSONDecoder().decode(SummaryCheck.self, from: Data(#"{"backend": "openai", "ok": false, "message": "служба «ChatGPT» не приняла ключ API — проверьте его в настройках"}"#.utf8))
+        #expect(!bad.ok && bad.model == nil && bad.text(title: "ChatGPT").hasPrefix("ChatGPT не отвечает: служба"))
+        let gone = try JSONDecoder().decode(ModelRemoval.self, from: Data(#"{"model": "summary_local", "removed": true, "freed_bytes": 5977000000}"#.utf8))
+        #expect(gone.text == "Модель удалена с диска, освободилось 6,0 ГБ.")
     }
 
     @Test func configGlossary() throws {

@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import audio
+from . import audio, minutes
 from . import replacements as repl
 from .config import Config
 from .merge import (absorb_low_speech, assign_words_to_speakers, build_utterances, dedupe_bleed,
@@ -82,6 +82,9 @@ class Pipeline:
         counts = speaker_counts(meeting, thr)
         write_status(session_dir, "done", summary(meeting, thr),
                      unknown_speakers=counts["unknown"], low_speech_speakers=counts["low_speech"])
+        if self.cfg.summary.enabled:
+            # Итоги пишет отдельный процесс (движок подхватит заявку): здесь память занята моделями распознавания.
+            minutes.request(session_dir)
         return meeting
 
     def _step(self, session_dir: Path, message: str, progress: float) -> None:

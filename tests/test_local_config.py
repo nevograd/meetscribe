@@ -48,7 +48,10 @@ def test_personal_lists_are_written_to_the_local_file_only(tmp_path):
     p = tmp_path / "config.toml"
     p.write_text(MAIN, encoding="utf-8")
     local = tmp_path / "config.local.toml"
-    assert LOCAL_KEYS == {"asr.glossary", "asr.replacements", "speakers.self_name", "paths.recordings"}
+    assert LOCAL_KEYS == {"asr.glossary", "asr.replacements", "speakers.self_name", "paths.recordings",
+                          "summary.enabled", "summary.backend", "summary.claude_model",
+                          "summary.openai_model", "summary.openai_base_url",
+                          "summary.deepseek_model", "summary.deepseek_base_url"}
     assert target_file(p, "asr.glossary") == local and target_file(p, "asr.backend") == p
 
     set_value(p, "asr.glossary", ["Papaya", "апельсин"])                            # личного файла ещё нет — создаётся

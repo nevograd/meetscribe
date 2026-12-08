@@ -38,6 +38,23 @@ final class SettingsModel: ObservableObject {
     @Published var models: [AsrModel] = []
     @Published var modelsError: String?
     @Published var modelNote: String?
+    // Итоги встречи: включены ли и кто их пишет (приходит вместе со списком моделей)
+    @Published var summary: SummaryInfo?
+    @Published var summaryError: String?
+    @Published var summaryNote: String?
+    /// У какого способа раскрыт блок «Подключение», и его поля. Ключ живёт только в поле: в настройки он не
+    /// пишется, движок кладёт его в связку ключей macOS.
+    @Published var summaryOpen: String?
+    @Published var summaryKey = ""
+    @Published var summaryModelText = ""
+    @Published var summaryURLText = ""
+    @Published var summaryBusy = false
+    /// Идёт проверка подключения этого способа; её последний ответ по каждому способу.
+    @Published var summaryChecking: String?
+    @Published var summaryChecks: [String: SummaryCheck] = [:]
+    @Published var confirmRemoveSummaryModel = false
+    private var summaryRefill = false
+    private var summaryOpenedForShot = false
     // Термины
     @Published var glossary: [String] = []
     @Published var newTerm = ""
@@ -110,7 +127,175 @@ final class SettingsModel: ObservableObject {
                 return
             }
             self.models = list.models
+            self.summary = list.summary
+            // MEETSCRIBE_SUMMARY_OPEN — только для проверки: какой способ показать с раскрытым подключением на снимке.
+            if self.summaryOpen == nil, !self.summaryOpenedForShot,
+               let id = ProcessInfo.processInfo.environment["MEETSCRIBE_SUMMARY_OPEN"],
+               let b = list.summary?.backends.first(where: { $0.id == id }) {
+                self.openConnection(b)
+            }
+            self.summaryOpenedForShot = true
+            if self.summaryRefill, let b = list.summary?.backends.first(where: { $0.id == self.summaryOpen }) {
+                self.openConnection(b)                // движок мог поправить значение (убрать пробелы, косую черту)
+            }
+            self.summaryRefill = false
         }
+    }
+
+    // MARK: итоги встречи
+
+    /// Итоги пишет отдельный процесс, который читает настройки заново, — движок перезапускать не нужно.
+    private func setSummary(_ key: String, _ value: String, note: String) {
+        summaryError = nil
+        summaryNote = nil
+        EngineCLI.async(config, ["config", "set", key, value]) { [weak self] out in
+            guard let self else { return }
+            if let snap = out.decode(ConfigSnapshot.self) {
+                self.snapshot = snap
+                self.fill(snap)
+                self.summaryNote = note
+            } else {
+                self.summaryError = out.failure
+            }
+            self.loadModels()                         // вернёт выключатель и выбор к тому, что реально в файле
+        }
+    }
+
+    func setSummaryEnabled(_ on: Bool) {
+        guard summary?.enabled != on else { return }
+        summary?.enabled = on
+        setSummary("summary.enabled", on ? "true" : "false",
+                   note: on ? "Итоги будут писаться после каждой готовой стенограммы — со следующей встречи."
+                            : "Итоги сами писаться не будут. Для отдельной встречи: меню → Последние встречи → Написать итоги.")
+    }
+
+    /// Раскрыть или свернуть «Подключение» способа; поля заполняются тем, что сейчас в настройках.
+    func toggleConnection(_ b: SummaryBackend) {
+        if summaryOpen == b.id {
+            summaryOpen = nil
+        } else {
+            openConnection(b)
+        }
+        summaryKey = ""
+    }
+
+    private func openConnection(_ b: SummaryBackend) {
+        summaryOpen = b.id
+        summaryModelText = b.connection?.model ?? ""
+        summaryURLText = b.connection?.baseURL ?? ""
+    }
+
+    /// Модель или адрес способа (`what` — `model` или `base_url`): проверяет и записывает движок.
+    func saveConnection(_ b: SummaryBackend, _ what: String) {
+        let value = (what == "model" ? summaryModelText : summaryURLText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let old = what == "model" ? b.connection?.model : b.connection?.baseURL
+        guard value != old else { return }
+        summaryChecks[b.id] = nil                       // прежняя проверка была с другими настройками
+        summaryRefill = true
+        setSummary(b.settingKey(what), value,
+                   note: "«\(b.title)»: " + (what == "model" ? "модель — \(value.isEmpty ? "выбранная в самой программе" : value)"
+                                                             : "адрес — \(value)") + ". Действует со следующих итогов.")
+    }
+
+    /// Ключ службы уходит движку через stdin (не аргументом) и ложится в связку ключей macOS.
+    func saveSummaryKey(_ b: SummaryBackend) {
+        let key = summaryKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !summaryBusy else { return }
+        summaryError = nil
+        summaryNote = nil
+        summaryBusy = true
+        EngineCLI.async(config, ["summary-backend", "key", b.id], input: Data((key + "\n").utf8)) { [weak self] out in
+            guard let self else { return }
+            self.summaryBusy = false
+            if out.code == 0 {
+                self.summaryKey = ""
+                self.summaryChecks[b.id] = nil
+                self.summaryNote = "Ключ для «\(b.title)» сохранён в связке ключей macOS."
+            } else {
+                self.summaryError = out.failure
+            }
+            self.loadModels()
+        }
+    }
+
+    func forgetSummaryKey(_ b: SummaryBackend) {
+        guard !summaryBusy else { return }
+        summaryError = nil
+        summaryNote = nil
+        summaryBusy = true
+        EngineCLI.async(config, ["summary-backend", "forget", b.id]) { [weak self] out in
+            guard let self else { return }
+            self.summaryBusy = false
+            if out.code == 0 {
+                self.summaryChecks[b.id] = nil
+                self.summaryNote = "Ключ для «\(b.title)» убран из связки ключей macOS."
+            } else {
+                self.summaryError = out.failure
+            }
+            self.loadModels()
+        }
+    }
+
+    /// Короткий настоящий запрос к способу (текста встреч в нём нет): отвечает ли он с этими настройками.
+    func checkSummary(_ b: SummaryBackend) {
+        guard summaryChecking == nil else { return }
+        summaryChecking = b.id
+        summaryChecks[b.id] = nil
+        EngineCLI.async(config, ["summary-backend", "check", b.id]) { [weak self] out in
+            guard let self else { return }
+            self.summaryChecking = nil
+            self.summaryChecks[b.id] = out.decodeAnyCode(SummaryCheck.self)
+                ?? SummaryCheck(backend: b.id, ok: false, message: out.failure)
+        }
+    }
+
+    /// Локальная модель для итогов, если она сейчас лежит на диске.
+    var summaryModelOnDisk: AsrModel? {
+        summary?.backends.compactMap(\.model).first { $0.downloaded }
+    }
+
+    /// Удалить файлы локальной модели с диска (после вопроса). Записей и стенограмм это не касается.
+    func removeSummaryModel() {
+        guard let m = summaryModelOnDisk, !summaryBusy, downloads.activeID == nil else { return }
+        summaryError = nil
+        summaryNote = nil
+        summaryBusy = true
+        EngineCLI.async(config, ["models", "remove", m.id]) { [weak self] out in
+            guard let self else { return }
+            self.summaryBusy = false
+            if let done = out.decode(ModelRemoval.self) {
+                self.summaryNote = done.text + " Скачать её снова можно здесь же."
+            } else {
+                self.summaryError = out.failure
+            }
+            self.loadModels()
+        }
+    }
+
+    /// Нажатие на способ: готовый — выбрать, локальную модель без весов — скачать и выбрать,
+    /// службу без ключа — раскрыть её подключение.
+    func chooseSummary(_ b: SummaryBackend) {
+        summaryError = nil
+        summaryNote = nil
+        if b.isService && !b.ready {
+            openConnection(b)
+            summaryError = "«\(b.title)»: \(b.blocker ?? "не готов")"
+            return
+        }
+        if let m = b.model, !m.downloaded {
+            if let blocker = m.blocker {
+                summaryError = "«\(b.title)»: \(blocker)"
+                return
+            }
+            downloads.start(m, select: !b.selected, key: "summary.backend", value: b.id)
+            return
+        }
+        if let blocker = b.blocker {
+            summaryError = "«\(b.title)»: \(blocker)"
+            return
+        }
+        guard !b.selected else { return }
+        setSummary("summary.backend", b.id, note: "Итоги пишет: \(b.title). Действует со следующих итогов.")
     }
 
     /// Нажатие на модель: скачанную — выбрать, нескачанную — скачать (с прогрессом) и выбрать после скачивания.
@@ -421,6 +606,7 @@ struct SettingsView: View {
                 Text(RawRetention.caption(days: model.rawKeepDays))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            SummarySection(model: model, downloads: model.downloads)
             ModelsSection(model: model, downloads: model.downloads)
             GlossarySection(model: model)
             PeopleSection(model: model)
@@ -468,6 +654,164 @@ struct SettingsView: View {
     }
 }
 
+/// Итоги встречи отдельным файлом: писать ли их после каждой встречи и кто пишет.
+struct SummarySection: View {
+    @ObservedObject var model: SettingsModel
+    @ObservedObject var downloads: ModelDownloads
+
+    var body: some View {
+        Section {
+            Toggle("Писать итоги после каждой встречи",
+                   isOn: Binding(get: { model.summary?.enabled ?? false }, set: { model.setSummaryEnabled($0) }))
+                .disabled(model.summary == nil)
+                .confirmationDialog("Удалить модель для итогов с диска?", isPresented: $model.confirmRemoveSummaryModel) {
+                    Button("Удалить", role: .destructive) { model.removeSummaryModel() }
+                    Button("Не удалять", role: .cancel) {}
+                } message: {
+                    Text("Освободится " + ByteFormat.text(model.summaryModelOnDisk?.sizeBytes ?? model.summaryModelOnDisk?.expectedBytes ?? 0)
+                         + ". Записи и стенограммы не затрагиваются. Пока модель не скачана снова, локально итоги писаться не будут.")
+                }
+            if let s = model.summary {
+                if let w = s.warning { Text(w).font(.caption).foregroundStyle(.red) }
+                Text("Кто пишет итоги:")
+                ForEach(s.backends) { b in row(b) }
+            } else if model.modelsError == nil {
+                Text("Читаю настройки итогов…").foregroundStyle(.secondary)
+            }
+            let mine = downloads.lastID != nil && model.summary?.backends.contains { $0.model?.id == downloads.lastID } == true
+            if let e = model.summaryError ?? (mine ? downloads.error : nil) {
+                Text(e).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            }
+            if let n = model.summaryNote ?? (mine ? downloads.note : nil) {
+                Label(n, systemImage: "checkmark.circle").font(.callout).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Итоги встречи")
+        } footer: {
+            Text("Итоги — отдельный файл «<встреча>_итоги.md» рядом со стенограммой: кратко, темы, решения, открытые вопросы, задачи. Их пишет языковая модель по тексту стенограммы, и она может ошибаться — важное сверяйте с записью. Наружу уходит только текст стенограммы и только при способах Claude, ChatGPT и DeepSeek; модель на этом Mac работает без сети. Написать итоги готовой встречи или переписать их заново: меню → Последние встречи. Имя, данное спикеру позже, подставится и в готовые итоги.")
+                .font(.caption)
+        }
+    }
+
+    @ViewBuilder private func row(_ b: SummaryBackend) -> some View {
+        let active = b.model != nil && downloads.activeID == b.model?.id
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: b.selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(b.selected ? Color.accentColor : Color.secondary)
+                    .font(.title3)
+                    .accessibilityLabel(b.selected ? "выбран" : "не выбран")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(b.title).fontWeight(b.selected ? .semibold : .regular)
+                    Text(b.note).font(.caption).foregroundStyle(.secondary)
+                    Text(b.statusText).font(.caption).foregroundStyle(b.ready || b.model != nil ? Color.secondary : Color.orange)
+                        .textSelection(.enabled)
+                    if let blocker = b.model?.blocker {
+                        Text(blocker).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                    }
+                    if active {
+                        if let f = downloads.progress?.fraction {
+                            ProgressView(value: f)
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text("Скачивается: " + (downloads.progress?.text ?? "подключаюсь…")).font(.caption).monospacedDigit()
+                    }
+                }
+                Spacer(minLength: 8)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if active {
+                        Button("Отмена") { downloads.cancel() }
+                    } else if let title = b.buttonTitle {
+                        Button(title) { model.chooseSummary(b) }
+                            .disabled(downloads.activeID != nil || model.summaryBusy
+                                      || (b.model == nil && !b.ready && !b.isService) || b.model?.blocker != nil)
+                    } else {
+                        Text("выбран").foregroundStyle(.secondary)
+                    }
+                    // у службы без ключа раскрывает подключение главная кнопка «Подключить…» — вторая не нужна
+                    if b.connection != nil, model.summaryOpen == b.id || !(b.isService && !b.ready) {
+                        Button(model.summaryOpen == b.id ? "Свернуть" : "Подключение") { model.toggleConnection(b) }
+                            .controlSize(.small)
+                    }
+                    if let m = b.model, m.downloaded, !active {
+                        Button("Удалить…") { model.confirmRemoveSummaryModel = true }
+                            .controlSize(.small)
+                            .disabled(model.summaryBusy || downloads.activeID != nil)
+                            .help("Удалить файлы модели с диска (\(ByteFormat.text(m.sizeBytes ?? m.expectedBytes))). Скачать снова можно в любой момент.")
+                    }
+                }
+            }
+            if model.summaryOpen == b.id, let c = b.connection {
+                connection(b, c).padding(.leading, 34)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    /// «Подключение» способа: ключ и адрес (у службы), модель, проверка коротким запросом.
+    @ViewBuilder private func connection(_ b: SummaryBackend, _ c: SummaryConnection) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if b.isService {
+                HStack {
+                    Text("Ключ API").frame(width: 70, alignment: .leading)
+                    SecureField("Ключ API", text: $model.summaryKey,
+                                prompt: Text(c.hasKey == true ? "ключ есть — вставьте новый, чтобы заменить" : "вставьте ключ службы"))
+                        .labelsHidden().textFieldStyle(.roundedBorder)
+                        .onSubmit { model.saveSummaryKey(b) }
+                    Button("Сохранить") { model.saveSummaryKey(b) }
+                        .disabled(model.summaryBusy || model.summaryKey.trimmingCharacters(in: .whitespaces).isEmpty)
+                    if b.canForgetKey {
+                        Button("Убрать") { model.forgetSummaryKey(b) }.disabled(model.summaryBusy)
+                    }
+                }
+                Text("Ключ хранится в связке ключей macOS, в файлы настроек не пишется.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Text("Модель").frame(width: 70, alignment: .leading)
+                TextField("Модель", text: $model.summaryModelText, prompt: Text(c.modelDefault ?? ""))
+                    .labelsHidden().textFieldStyle(.roundedBorder)
+                    .onSubmit { model.saveConnection(b, "model") }
+                Button("Сохранить") { model.saveConnection(b, "model") }
+                    .disabled(model.summaryModelText.trimmingCharacters(in: .whitespaces) == c.model)
+            }
+            if let hint = c.modelHint {
+                Text(hint + (c.modelDefault.map { $0.isEmpty ? "" : "; по умолчанию — \($0)" } ?? ""))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if b.isService {
+                HStack {
+                    Text("Адрес").frame(width: 70, alignment: .leading)
+                    TextField("Адрес", text: $model.summaryURLText, prompt: Text(c.baseURLDefault ?? ""))
+                        .labelsHidden().textFieldStyle(.roundedBorder)
+                        .onSubmit { model.saveConnection(b, "base_url") }
+                    Button("Сохранить") { model.saveConnection(b, "base_url") }
+                        .disabled(model.summaryURLText.trimmingCharacters(in: .whitespaces) == (c.baseURL ?? ""))
+                }
+                Text("Адрес службы; менять нужно, только если вы ходите к ней через другой адрес с тем же протоколом. По умолчанию — \(c.baseURLDefault ?? "").")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Проверить подключение") { model.checkSummary(b) }
+                    .disabled(model.summaryChecking != nil || (b.isService && !b.ready))
+                if model.summaryChecking == b.id {
+                    ProgressView().controlSize(.small)
+                    Text("отправляю короткий запрос…").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let r = model.summaryChecks[b.id] {
+                Label(r.text(title: b.title), systemImage: r.ok ? "checkmark.circle" : "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(r.ok ? Color.secondary : Color.red).textSelection(.enabled)
+            }
+            Text("Проверка отправляет способу одно короткое сообщение; текста встреч в нём нет.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
+    }
+}
+
 /// Выбор модели распознавания: скачана ли, сколько весит, проходила ли проверочный прогон.
 struct ModelsSection: View {
     @ObservedObject var model: SettingsModel
@@ -479,10 +823,11 @@ struct ModelsSection: View {
             if model.models.isEmpty && model.modelsError == nil {
                 Text("Читаю список моделей…").foregroundStyle(.secondary)
             }
-            if let e = model.modelsError ?? downloads.error {
+            let mine = downloads.lastID == nil || model.models.contains { $0.id == downloads.lastID }
+            if let e = model.modelsError ?? (mine ? downloads.error : nil) {
                 Text(e).font(.callout).foregroundStyle(.red).textSelection(.enabled)
             }
-            if let n = model.modelNote ?? downloads.note {
+            if let n = model.modelNote ?? (mine ? downloads.note : nil) {
                 Label(n, systemImage: "checkmark.circle").font(.callout).foregroundStyle(.secondary)
             }
         } header: {

@@ -3,7 +3,7 @@ import Foundation
 /// Уведомление, которое оболочка показывает по событию движка.
 public struct Notice: Equatable, Sendable {
     public enum Kind: String, Sendable {
-        case recordingStarted, micSilent, systemSilent, transcriptReady, recordingDeleted, error
+        case recordingStarted, micSilent, systemSilent, transcriptReady, summaryReady, recordingDeleted, error
     }
 
     public var kind: Kind
@@ -12,6 +12,7 @@ public struct Notice: Equatable, Sendable {
     public var session: String?
     /// Для transcriptReady: сколько спикеров стоит назвать (без «мало речи»).
     public var unknownSpeakers: Int
+    /// Файл, который открывается по нажатию: стенограмма (transcriptReady) или итоги (summaryReady).
     public var txt: String?
 
     public init(kind: Kind, title: String, body: String, session: String? = nil, unknownSpeakers: Int = 0,
@@ -51,6 +52,14 @@ public struct Notice: Equatable, Sendable {
         case "processing_failed":
             return Notice(kind: .error, title: "Стенограмма не получилась",
                           body: [session, message].compactMap { $0 }.joined(separator: ": "), session: session)
+        case "summary_done":
+            return Notice(kind: .summaryReady, title: "Итоги встречи готовы",
+                          body: session.map { "Встреча \(SessionInfo.prettyName($0))." } ?? "", session: session,
+                          txt: d["md"]?.string)
+        case "summary_failed":
+            return Notice(kind: .error, title: "Итоги встречи не получились",
+                          body: [session.map(SessionInfo.prettyName), message].compactMap { $0 }.joined(separator: ": "),
+                          session: session)
         case "recording_stopped":
             guard d["result"]?.string == "deleted" else { return nil }
             return Notice(kind: .recordingDeleted, title: "Запись удалена",

@@ -192,6 +192,50 @@ def cmd_process(cfg: Config, args) -> int:
     return 0
 
 
+def cmd_summary(cfg: Config, args) -> int:
+    """Итоги встречи отдельным файлом (<сессия>_итоги.md). С --request — заявка движку, иначе пишет сама."""
+    from . import minutes
+    sd = _session_dir(cfg, args.session)
+    if args.request:
+        if not (sd / f"{sd.name}.json").exists():
+            print(f"ошибка: нет {sd.name}.json — встреча ещё не транскрибирована", file=sys.stderr)
+            return 1
+        print(minutes.request(sd, force=args.force))
+        return 0
+    res = minutes.run(sd, cfg, backend=args.backend or None, force=args.force,
+                      log=lambda m: print(m, file=sys.stderr, flush=True))
+    print(json.dumps(res, ensure_ascii=False))
+    return {"done": 0, "error": 1}.get(res["state"], minutes.EXIT_NOTHING)
+
+
+def cmd_summary_backend(cfg: Config, args) -> int:
+    """Подключение способа, которым пишутся итоги: проверка связи и ключ внешней службы (для окна настроек).
+
+    check  — настоящий короткий запрос к способу (текста встреч в нём нет); код 0 — отвечает, 1 — нет;
+    key    — сохранить ключ службы в связке ключей macOS; ключ читается из stdin, в аргументах его нет;
+    forget — убрать ключ из связки.
+    Сам ключ эта команда никогда не печатает.
+    """
+    from . import keys, minutes
+    if args.action == "check":
+        res = minutes.check(cfg, args.backend)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res["ok"] else 1
+    try:
+        if args.action == "key":
+            keys.put(args.backend, sys.stdin.readline())
+            print(json.dumps({"backend": args.backend, "has_key": True, "key_source": "keychain"}, ensure_ascii=False))
+        else:
+            removed = keys.remove(args.backend)
+            src = keys.source(args.backend)              # в переменной окружения ключ мог остаться
+            print(json.dumps({"backend": args.backend, "removed": removed, "has_key": src is not None,
+                              "key_source": src}, ensure_ascii=False))
+    except keys.KeyStoreError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_request(cfg: Config, args) -> int:
     from .status import request_transcription
     print(request_transcription(_session_dir(cfg, args.session)))
@@ -205,8 +249,12 @@ def cmd_pending(cfg: Config, args) -> int:
     return 0
 
 
+SUMMARY_STATES = {"done": "есть", "queued": "в очереди", "running": "пишутся", "error": "не получились",
+                  "skipped": "не из чего"}
+
+
 def cmd_list(cfg: Config, args) -> int:
-    from .status import read_status, sessions
+    from .status import read_status, sessions, summary_info
     root = cfg.recordings_dir
     if args.json:
         print(json.dumps(sessions(root, args.limit or None), ensure_ascii=False))
@@ -214,7 +262,9 @@ def cmd_list(cfg: Config, args) -> int:
     for d in sorted(root.iterdir()) if root.is_dir() else []:
         if d.is_dir() and not d.name.startswith((".", "_")):
             st = read_status(d)
-            print(f"{d.name}\t{st.get('state', '-')}\t{st.get('app') or '-'}\t{st.get('message', '')}")
+            summ = summary_info(d)["state"]
+            print(f"{d.name}\t{st.get('state', '-')}\t{st.get('app') or '-'}\t{st.get('message', '')}"
+                  + (f"\tитоги: {SUMMARY_STATES.get(summ, summ)}" if summ else ""))
     return 0
 
 
@@ -231,13 +281,40 @@ def cmd_name(cfg: Config, args) -> int:
     return 0
 
 
+def _remove_model(cfg: Config, model_id: str) -> int:
+    """Удаляет скачанные файлы модели из кэша (записей и стенограмм не касается; скачать заново можно всегда)."""
+    from . import modelstore
+    from .status import sessions
+    try:
+        spec = modelstore.get_spec(model_id)
+        if spec.id == cfg.asr.backend:
+            raise modelstore.ModelError(f"{spec.title} выбрана для распознавания — сначала выберите другую модель")
+        if spec.id == modelstore.SUMMARY_MODEL.id and any(
+                r.get("summary_state") == "running" for r in sessions(cfg.recordings_dir)):
+            raise modelstore.ModelError("сейчас пишутся итоги встречи — дождитесь конца и повторите")
+        if not modelstore.is_downloaded(spec) and not any(
+                modelstore._repo_dir(r.repo, modelstore.hub_cache_dir()).is_dir() for r in spec.repos):
+            raise modelstore.ModelError(f"{spec.title} не скачана — удалять нечего")
+        freed = modelstore.remove(spec)
+    except modelstore.ModelError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps({"model": spec.id, "removed": True, "freed_bytes": freed}, ensure_ascii=False))
+    return 0
+
+
 def cmd_models(cfg: Config, args) -> int:
     """Модели распознавания: список с состоянием и скачивание (для окна настроек приложения)."""
     from .modelstore import ModelError, download, get_spec, list_models
     if args.action == "list":
         models = list_models(cfg.asr.backend, cfg.models_state_path)
         if args.json:
-            print(json.dumps({"selected": cfg.asr.backend, "models": models}, ensure_ascii=False))
+            from . import minutes
+            from .modelstore import summary_status
+            print(json.dumps({"selected": cfg.asr.backend, "models": models,
+                              "summary": summary_status(cfg.summary.enabled, cfg.summary.backend,
+                                                        minutes.program_status(cfg),
+                                                        minutes.services_status(cfg))}, ensure_ascii=False))
             return 0
         for m in models:
             size = f"{m['size_bytes'] / 1e6:.0f} МБ" if m["downloaded"] else f"не скачана, ≈ {m['expected_bytes'] / 1e6:.0f} МБ"
@@ -246,8 +323,10 @@ def cmd_models(cfg: Config, args) -> int:
             print(f"{m['id']:<12} {m['title']:<32} {size:<26} {', '.join(flags)}")
         return 0
     if not args.model:
-        print("нужно: meetscribe models download <модель>", file=sys.stderr)
+        print(f"нужно: meetscribe models {args.action} <модель>", file=sys.stderr)
         return 2
+    if args.action == "remove":
+        return _remove_model(cfg, args.model)
 
     def emit(obj: dict) -> None:
         print(json.dumps({"model": args.model, **obj}, ensure_ascii=False), flush=True)
@@ -281,7 +360,12 @@ def cmd_models(cfg: Config, args) -> int:
         if args.progress_json:
             emit({"phase": "cancelled"})
         print("\nскачивание прервано, недокачанные файлы убраны", file=sys.stderr)
-        return 130
+        # Выходим сразу, мимо обычного завершения Python: оно ждёт рабочие потоки библиотеки скачивания, а те
+        # продолжают качать уже удалённые файлы — у модели из нескольких больших файлов до самого конца
+        # (проверено 08.12.2026: после «Отмены» процесс жил, пока его не сняли).
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(130)
     if args.progress_json:
         emit({"phase": "done", "done": size, "total": size})
     else:
@@ -444,6 +528,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("session")
     p.add_argument("--force", action="store_true")
     p.set_defaults(fn=cmd_process)
+    p = sub.add_parser("summary", help="итоги встречи отдельным файлом рядом со стенограммой")
+    p.add_argument("session")
+    p.add_argument("--backend", default="", choices=["", "claude", "openai", "deepseek", "local"],
+                   help="кто пишет: local — модель на этом Mac; claude, openai, deepseek — текст стенограммы "
+                        "уходит наружу; по умолчанию — из настроек")
+    p.add_argument("--force", action="store_true", help="написать заново (прежние итоги останутся в .bak)")
+    p.add_argument("--request", action="store_true", help="не писать самой, а оставить заявку движку")
+    p.set_defaults(fn=cmd_summary)
+    p = sub.add_parser("summary-backend", help="способ, которым пишутся итоги: проверить связь, сохранить или убрать ключ службы")
+    p.add_argument("action", choices=["check", "key", "forget"],
+                   help="check — короткий проверочный запрос; key — ключ службы из stdin в связку ключей; forget — убрать ключ")
+    p.add_argument("backend", help="check: claude, openai, deepseek, local; key и forget: openai, deepseek")
+    p.set_defaults(fn=cmd_summary_backend)
     p = sub.add_parser("request", help="поставить заявку на транскрибацию (подхватит демон)")
     p.add_argument("session")
     p.set_defaults(fn=cmd_request)
@@ -467,8 +564,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--models", default="", help="через запятую; по умолчанию все: whisper_mlx,parakeet,gigaam")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_compare)
-    p = sub.add_parser("models", help="модели распознавания: состояние и скачивание")
-    p.add_argument("action", choices=["list", "download"])
+    p = sub.add_parser("models", help="модели распознавания и модель для итогов: состояние, скачивание, удаление с диска")
+    p.add_argument("action", choices=["list", "download", "remove"])
     p.add_argument("model", nargs="?")
     p.add_argument("--json", action="store_true", help="для list: JSON")
     p.add_argument("--progress-json", action="store_true", help="для download: прогресс строками JSON в stdout")

@@ -12,19 +12,30 @@ public struct SessionInfo: Codable, Equatable, Sendable, Identifiable {
     public var mp3: String?
     /// В каком приложении шла встреча; nil — неизвестно (записана до того, как это стало сохраняться).
     public var app: String?
+    /// Файл итогов встречи; nil — итогов нет.
+    public var summaryPath: String?
+    /// Что с итогами: queued | running | done | error | skipped; nil — их не писали.
+    public var summaryState: String?
+    public var summaryMessage: String?
 
     public var id: String { session }
 
     enum CodingKeys: String, CodingKey {
         case session, dir, state, message, txt, mp3, app
+        case summaryPath = "summary"
         case unknownSpeakers = "unknown_speakers"
         case lowSpeechSpeakers = "low_speech_speakers"
+        case summaryState = "summary_state"
+        case summaryMessage = "summary_message"
     }
 
     public init(session: String, dir: String, state: String? = nil, message: String? = nil,
                 unknownSpeakers: Int? = nil, lowSpeechSpeakers: Int? = nil, txt: String? = nil, mp3: String? = nil,
-                app: String? = nil) {
+                app: String? = nil, summaryPath: String? = nil, summaryState: String? = nil, summaryMessage: String? = nil) {
         self.app = app
+        self.summaryPath = summaryPath
+        self.summaryState = summaryState
+        self.summaryMessage = summaryMessage
         self.session = session
         self.dir = dir
         self.state = state

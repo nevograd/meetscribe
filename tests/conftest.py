@@ -1,9 +1,27 @@
+import os
+import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from meetscribe.config import load_config
+
+
+@pytest.fixture(autouse=True)
+def fake_keychain(tmp_path_factory, monkeypatch):
+    """Ни один тест не ходит в настоящую связку ключей и не видит настоящих ключей служб из окружения."""
+    d = tmp_path_factory.mktemp("keychain")
+    prog = d / "security"
+    prog.write_text(f"#!{sys.executable}\n" + (Path(__file__).parent / "fake_security.py").read_text(encoding="utf-8"),
+                    encoding="utf-8")
+    prog.chmod(prog.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("MEETSCRIBE_SECURITY", str(prog))
+    monkeypatch.setenv("FAKE_KEYCHAIN_FILE", str(d / "store.json"))
+    for name in ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "FAKE_KEYCHAIN_LOCKED"):
+        monkeypatch.delenv(name, raising=False)
+    return d / "store.json"
 
 
 @pytest.fixture

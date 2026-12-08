@@ -1,7 +1,7 @@
 import Foundation
 import MeetscribeCore
 
-/// Скачивание моделей распознавания (`meetscribe models download <модель> --progress-json`).
+/// Скачивание моделей — распознавания и той, что пишет итоги (`meetscribe models download <модель> --progress-json`).
 ///
 /// Живёт дольше окна настроек: окно можно закрыть, скачивание продолжится, а когда модель скачается,
 /// она сама станет выбранной — человек нажал «Скачать и выбрать» именно за этим. Одновременно качается
@@ -10,6 +10,8 @@ import MeetscribeCore
 final class ModelDownloads: ObservableObject {
     @Published private(set) var activeID: String?
     @Published private(set) var activeTitle = ""
+    /// Модель последнего скачивания (идущего или законченного): по ней раздел настроек узнаёт «своё» сообщение.
+    @Published private(set) var lastID: String?
     @Published private(set) var progress: DownloadProgress?
     @Published private(set) var error: String?
     @Published private(set) var note: String?
@@ -30,7 +32,9 @@ final class ModelDownloads: ObservableObject {
         self.log = log
     }
 
-    func start(_ model: AsrModel, select: Bool) {
+    /// select — после скачивания записать в настройки `key = value` (по умолчанию — выбрать модель распознавания;
+    /// у модели для итогов встречи это `summary.backend = local`).
+    func start(_ model: AsrModel, select: Bool, key: String = "asr.backend", value: String? = nil) {
         guard activeID == nil else { return }
         generation += 1
         let gen = generation
@@ -65,7 +69,9 @@ final class ModelDownloads: ObservableObject {
             let code = proc.terminationReason == .uncaughtSignal ? -proc.terminationStatus : proc.terminationStatus
             // Небольшая задержка: последние строки из труб приходят отдельными событиями и могут отстать от выхода.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                MainActor.assumeIsolated { [weak self] in self?.exited(model, select: select, code: code, gen: gen) }
+                MainActor.assumeIsolated { [weak self] in
+                    self?.exited(model, select: select, key: key, value: value ?? id, code: code, gen: gen)
+                }
             }
         }
         do {
@@ -77,6 +83,7 @@ final class ModelDownloads: ObservableObject {
         }
         process = p
         activeID = id
+        lastID = id
         activeTitle = model.title
         progress = DownloadProgress(model: id, phase: "download")
         log("скачивание модели \(id): начато, pid \(p.processIdentifier)")
@@ -105,7 +112,7 @@ final class ModelDownloads: ObservableObject {
         if errTail.count > 5 { errTail.removeFirst(errTail.count - 5) }
     }
 
-    private func exited(_ model: AsrModel, select: Bool, code: Int32, gen: Int) {
+    private func exited(_ model: AsrModel, select: Bool, key: String, value: String, code: Int32, gen: Int) {
         guard gen == generation else { return }
         process = nil
         readers = []
@@ -127,11 +134,12 @@ final class ModelDownloads: ObservableObject {
             onFinished()
             return
         }
-        EngineCLI.async(config, ["config", "set", "asr.backend", model.id]) { [weak self] out in
+        EngineCLI.async(config, ["config", "set", key, value]) { [weak self] out in
             guard let self else { return }
             if out.code == 0 {
-                self.note = "«\(model.title)» скачана и выбрана. Действует со следующей обработки."
-                self.log("модель распознавания: \(model.id)")
+                self.note = "«\(model.title)» скачана и выбрана. "
+                    + (key == "asr.backend" ? "Действует со следующей обработки." : "Действует со следующих итогов.")
+                self.log("настройка после скачивания: \(key) = \(value)")
             } else {
                 self.error = "«\(model.title)» скачана, но выбрать её не удалось: \(out.failure)"
             }

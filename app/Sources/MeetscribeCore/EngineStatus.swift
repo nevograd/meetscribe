@@ -53,19 +53,22 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var message: String?
     public var pausedUntil: String?
     public var autoRecord: Bool?
+    /// Чем занят движок в состоянии processing: "summary" — пишет итоги встречи; nil — делает стенограмму.
+    public var job: String?
     public var event: String?
     public var data: [String: JSONValue]?
     public var ts: String?
 
     enum CodingKeys: String, CodingKey {
-        case state, session, since, progress, message, event, data, ts
+        case state, session, since, progress, message, event, data, ts, job
         case pausedUntil = "paused_until"
         case autoRecord = "auto_record"
     }
 
     public init(state: EngineState, session: String? = nil, since: String? = nil, progress: Double? = nil,
-                message: String? = nil, pausedUntil: String? = nil, autoRecord: Bool? = nil,
+                message: String? = nil, pausedUntil: String? = nil, autoRecord: Bool? = nil, job: String? = nil,
                 event: String? = nil, data: [String: JSONValue]? = nil, ts: String? = nil) {
+        self.job = job
         self.state = state
         self.session = session
         self.since = since
@@ -141,6 +144,10 @@ public enum StatusPresenter {
             if let start = parseDate(s.since) { return "● Запись \(duration(now.timeIntervalSince(start)))" }
             return "● Запись"
         case .processing:
+            if s.job == "summary" {
+                let step = s.message.flatMap { $0.isEmpty || $0 == "пишу итоги" ? nil : " (\($0))" } ?? ""
+                return "Пишу итоги \(s.session ?? "")…\(step)"
+            }
             var text = "Обработка \(s.session ?? "")…"
             if let p = s.progress { text += " \(Int((p * 100).rounded()))%" }
             return text
