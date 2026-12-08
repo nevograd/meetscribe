@@ -121,6 +121,25 @@ class OutputCfg:
 
 
 @dataclass
+class SummaryCfg:
+    """Итоги встречи отдельным файлом (minutes.py)."""
+    enabled: bool = False             # писать итоги сами после каждой готовой стенограммы
+    # кто пишет: "local" — модель на этом Mac; "claude" — внешняя программа, "openai" и "deepseek" — внешние
+    # службы (у всех трёх текст стенограммы уходит наружу)
+    backend: str = "local"
+    claude_binary: str = "claude"     # имя или путь программы
+    claude_model: str = "sonnet"      # пусто — модель, выбранная в самой программе
+    # Службы: модель и адрес; ключ доступа — в связке ключей macOS (keys.py), в файлах настроек его нет.
+    # Имена моделей — из документации служб на 08.12.2026; они меняются, поэтому правятся в настройках.
+    openai_model: str = "gpt-6.2-sol"
+    openai_base_url: str = "https://api.openai.com/v1"
+    deepseek_model: str = "deepseek-v4-pro"
+    deepseek_base_url: str = "https://api.deepseek.com"
+    timeout_s: float = 900.0
+    min_words: int = 40               # в стенограмме меньше слов — итоги писать не из чего
+
+
+@dataclass
 class Config:
     root: Path
     paths: PathsCfg = field(default_factory=PathsCfg)
@@ -131,6 +150,7 @@ class Config:
     diarization: DiarCfg = field(default_factory=DiarCfg)
     speakers: SpeakersCfg = field(default_factory=SpeakersCfg)
     output: OutputCfg = field(default_factory=OutputCfg)
+    summary: SummaryCfg = field(default_factory=SummaryCfg)
 
     @property
     def recordings_dir(self) -> Path:
@@ -164,6 +184,7 @@ _SECTIONS = {
     "diarization": DiarCfg,
     "speakers": SpeakersCfg,
     "output": OutputCfg,
+    "summary": SummaryCfg,
 }
 
 

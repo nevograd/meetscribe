@@ -81,6 +81,11 @@ struct CLIOutput: Sendable {
         guard code == 0 else { return nil }
         return try? JSONDecoder().decode(type, from: stdout)
     }
+
+    /// Ответ команды, которая и при отказе (код 1) печатает JSON с причиной, — например, проверка подключения.
+    func decodeAnyCode<T: Decodable>(_ type: T.Type) -> T? {
+        try? JSONDecoder().decode(type, from: stdout)
+    }
 }
 
 /// Разовые команды движку: `python -m meetscribe --config … <команда>`. Все правила — в Python,
@@ -88,13 +93,15 @@ struct CLIOutput: Sendable {
 enum EngineCLI {
     private final class Box: @unchecked Sendable { var data = Data() }
 
-    static func run(_ config: EngineConfig, _ args: [String]) -> CLIOutput {
+    /// input — что отдать команде в stdin (ключ службы: в аргументах он был бы виден в списке процессов).
+    static func run(_ config: EngineConfig, _ args: [String], input: Data? = nil) -> CLIOutput {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: config.python)
         p.arguments = config.arguments(args)
         p.environment = config.environment(base: ProcessInfo.processInfo.environment)
         p.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-        p.standardInput = FileHandle.nullDevice
+        let stdin = input == nil ? nil : Pipe()
+        p.standardInput = stdin ?? FileHandle.nullDevice
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
@@ -103,6 +110,10 @@ enum EngineCLI {
         } catch {
             return CLIOutput(code: -1, stdout: Data(),
                              stderr: "не удалось запустить \(config.python): \(error.localizedDescription)")
+        }
+        if let stdin, let input {                      // несколько десятков байт: в трубу помещаются целиком
+            try? stdin.fileHandleForWriting.write(contentsOf: input)
+            try? stdin.fileHandleForWriting.close()
         }
         let errBox = Box()
         let group = DispatchGroup()
@@ -117,9 +128,10 @@ enum EngineCLI {
         return CLIOutput(code: p.terminationStatus, stdout: outData, stderr: String(decoding: errBox.data, as: UTF8.self))
     }
 
-    static func async(_ config: EngineConfig, _ args: [String], _ done: @escaping @MainActor (CLIOutput) -> Void) {
+    static func async(_ config: EngineConfig, _ args: [String], input: Data? = nil,
+                      _ done: @escaping @MainActor (CLIOutput) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = run(config, args)
+            let result = run(config, args, input: input)
             onMain { done(result) }
         }
     }

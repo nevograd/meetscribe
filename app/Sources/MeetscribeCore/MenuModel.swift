@@ -10,6 +10,8 @@ public enum MenuAction: Equatable, Sendable {
     case recordNow, stopRecording
     case pause(PauseKind), resume
     case who(session: String)
+    /// Заявка движку «напиши итоги этой встречи»; force — переписать готовые (прежние останутся в .bak).
+    case summarize(session: String, force: Bool)
     case open(path: String)
     case reveal(path: String)
     case openRecordings, settings, log, restartEngine
@@ -128,9 +130,31 @@ public enum MenuModel {
     static func sessionEntry(_ s: SessionInfo) -> MenuEntry {
         var children: [MenuEntry] = []
         if let txt = s.txt { children.append(MenuEntry("Открыть стенограмму", .open(path: txt))) }
+        if let md = s.summaryPath { children.append(MenuEntry("Открыть итоги", .open(path: md))) }
         if let mp3 = s.mp3 { children.append(MenuEntry("Открыть запись (mp3)", .open(path: mp3))) }
         children.append(MenuEntry("Показать в Finder", .reveal(path: s.dir)))
         if s.hasUnnamed { children.append(MenuEntry("Кто это?…", .who(session: s.session))) }
+        if s.txt != nil { children += summaryEntries(s) }
         return MenuEntry(s.menuTitle, children: children)
+    }
+
+    /// Итоги встречи: что с ними сейчас и что можно сделать. Писать их можно только по готовой стенограмме.
+    static func summaryEntries(_ s: SessionInfo) -> [MenuEntry] {
+        let why = (s.summaryMessage ?? "").prefix(90)
+        switch s.summaryState {
+        case "queued":
+            return [MenuEntry("Итоги в очереди…")]
+        case "running":
+            return [MenuEntry("Итоги пишутся…")]
+        case "error":
+            return [MenuEntry("Итоги не получились" + (why.isEmpty ? "" : ": \(why)")),
+                    MenuEntry("Написать итоги ещё раз", .summarize(session: s.session, force: s.summaryPath != nil))]
+        case "skipped" where s.summaryPath == nil:
+            return [MenuEntry("Итогов нет" + (why.isEmpty ? "" : ": \(why)"))]
+        default:
+            return s.summaryPath != nil
+                ? [MenuEntry("Написать итоги заново", .summarize(session: s.session, force: true))]
+                : [MenuEntry("Написать итоги", .summarize(session: s.session, force: false))]
+        }
     }
 }

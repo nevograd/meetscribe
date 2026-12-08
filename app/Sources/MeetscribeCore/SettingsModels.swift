@@ -111,6 +111,147 @@ public struct AsrModel: Codable, Equatable, Sendable, Identifiable {
 public struct ModelList: Codable, Equatable, Sendable {
     public var selected: String
     public var models: [AsrModel]
+    /// Итоги встречи: включены ли и кто их пишет. nil — движок прежней версии.
+    public var summary: SummaryInfo?
+}
+
+/// Что у способа можно настроить в окне: модель, а у внешней службы ещё адрес и ключ (сам ключ сюда не приходит).
+public struct SummaryConnection: Codable, Equatable, Sendable {
+    public var model: String
+    public var modelDefault: String?
+    public var modelHint: String?
+    public var baseURL: String?
+    public var baseURLDefault: String?
+    public var hasKey: Bool?
+    /// Откуда ключ: `keychain` — связка ключей macOS, `env` — переменная окружения; nil — ключа нет.
+    public var keySource: String?
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case modelDefault = "model_default"
+        case modelHint = "model_hint"
+        case baseURL = "base_url"
+        case baseURLDefault = "base_url_default"
+        case hasKey = "has_key"
+        case keySource = "key_source"
+    }
+
+    public init(model: String, modelDefault: String? = nil, modelHint: String? = nil, baseURL: String? = nil,
+                baseURLDefault: String? = nil, hasKey: Bool? = nil, keySource: String? = nil) {
+        self.model = model
+        self.modelDefault = modelDefault
+        self.modelHint = modelHint
+        self.baseURL = baseURL
+        self.baseURLDefault = baseURLDefault
+        self.hasKey = hasKey
+        self.keySource = keySource
+    }
+}
+
+/// Способ писать итоги встречи: внешняя программа или служба (текст встречи уходит наружу) или модель на этом Mac.
+public struct SummaryBackend: Codable, Equatable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var note: String
+    /// Что известно о готовности словами (для внешней программы — где она найдена, для службы — есть ли ключ).
+    public var detail: String
+    public var selected: Bool
+    public var ready: Bool
+    /// Локальная модель, которую нужно скачать; nil — у способа модели на диске нет.
+    public var model: AsrModel?
+    /// `program` — внешняя программа, `api` — внешняя служба с ключом, `local` — модель на этом Mac.
+    public var kind: String?
+    public var connection: SummaryConnection?
+
+    public init(id: String, title: String, note: String = "", detail: String = "", selected: Bool = false,
+                ready: Bool = false, model: AsrModel? = nil, kind: String? = nil, connection: SummaryConnection? = nil) {
+        self.id = id
+        self.title = title
+        self.note = note
+        self.detail = detail
+        self.selected = selected
+        self.ready = ready
+        self.model = model
+        self.kind = kind
+        self.connection = connection
+    }
+
+    public var isService: Bool { kind == "api" }
+
+    /// «скачана, 6,0 ГБ» у локальной модели, иначе — что известно о программе или службе.
+    public var statusText: String { model?.sizeText ?? detail }
+
+    /// Почему способ сейчас не сработает; nil — готов.
+    public var blocker: String? {
+        if ready { return nil }
+        if let m = model { return m.blocker ?? (m.downloaded ? nil : "модель не скачана") }
+        return detail.isEmpty ? "не готов" : detail
+    }
+
+    /// Подпись кнопки в строке способа; nil — кнопки нет (способ уже выбран и готов).
+    public var buttonTitle: String? {
+        if let m = model, !m.downloaded { return selected ? "Скачать" : "Скачать и выбрать" }
+        if isService && !ready { return "Подключить…" }          // сначала ключ: без него выбирать нечего
+        return selected ? nil : "Выбрать"
+    }
+
+    /// Можно ли убрать ключ из окна: только тот, что лежит в связке (переменную окружения окно не меняет).
+    public var canForgetKey: Bool { connection?.keySource == "keychain" }
+
+    /// Ключ настройки, в котором лежит модель (`summary.openai_model`) или адрес способа.
+    public func settingKey(_ what: String) -> String { "summary.\(id)_\(what)" }
+}
+
+/// Ответ `meetscribe summary-backend check <способ>`: отвечает ли способ на короткий проверочный запрос.
+public struct SummaryCheck: Codable, Equatable, Sendable {
+    public var backend: String
+    public var ok: Bool
+    public var message: String
+    public var model: String?
+
+    public init(backend: String, ok: Bool, message: String, model: String? = nil) {
+        self.backend = backend
+        self.ok = ok
+        self.message = message
+        self.model = model
+    }
+
+    /// «ChatGPT: отвечает за 2 с, модель …» или «ChatGPT не отвечает: причина».
+    public func text(title: String) -> String {
+        ok ? "\(title): \(message)" : "\(title) не отвечает: \(message)"
+    }
+}
+
+/// Ответ `meetscribe models remove <модель>`.
+public struct ModelRemoval: Codable, Equatable, Sendable {
+    public var model: String
+    public var removed: Bool
+    public var freedBytes: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case model, removed
+        case freedBytes = "freed_bytes"
+    }
+
+    public var text: String { "Модель удалена с диска, освободилось " + ByteFormat.text(freedBytes) + "." }
+}
+
+public struct SummaryInfo: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var backend: String
+    public var backends: [SummaryBackend]
+
+    public init(enabled: Bool, backend: String, backends: [SummaryBackend]) {
+        self.enabled = enabled
+        self.backend = backend
+        self.backends = backends
+    }
+
+    /// Итоги включены, но выбранный способ не готов: предупреждение под выключателем.
+    public var warning: String? {
+        guard enabled, let b = backends.first(where: \.selected), let why = b.blocker else { return nil }
+        return "Сейчас итоги писаться не будут: \(why)."
+    }
 }
 
 /// Строка `meetscribe models download --progress-json`.

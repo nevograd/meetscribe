@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 from pathlib import Path
 
 from .util import now_iso, read_json, write_json_atomic
@@ -11,6 +12,13 @@ RAW_TRACKS = ("mic.wav", "system.wav")
 ACTIVE_STATES = {"recording", "running", "done", "discarded"}
 # Что записано при старте записи и должно пережить все смены статуса: приложение, в котором шла встреча.
 STICKY = ("app",)
+# Итоги встречи (minutes.py): файл рядом со стенограммой, заявка «напиши итоги» и состояние последней попытки.
+# Состояние лежит в своём файле, а не в status.json: его пишет отдельный процесс, пока status.json могут
+# переписывать другие (назначение имени в окне «Кто это?»).
+SUMMARY_SUFFIX = "_итоги.md"
+SUMMARY_MARKER = ".summary_requested"
+SUMMARY_STATE = ".summary.json"
+SUMMARY_STALE_S = 2 * 3600     # «итоги пишутся» дольше этого без единой отметки: процесс умер, не записав исход
 
 
 def write_status(session_dir: Path, state: str, message: str = "", **extra) -> None:
@@ -37,6 +45,7 @@ def sessions(recordings_dir: Path, limit: int | None = None) -> list[dict]:
     for d in dirs[:limit] if limit else dirs:
         st = read_status(d)
         txt, mp3 = d / f"{d.name}.txt", d / f"{d.name}.mp3"
+        summ = summary_info(d)
         out.append({
             "session": d.name,
             "dir": str(d),
@@ -47,8 +56,42 @@ def sessions(recordings_dir: Path, limit: int | None = None) -> list[dict]:
             "low_speech_speakers": st.get("low_speech_speakers", 0),
             "txt": str(txt) if txt.exists() else None,
             "mp3": str(mp3) if mp3.exists() else None,
+            "summary": summ["path"],
+            "summary_state": summ["state"],
+            "summary_message": summ["message"],
         })
     return out
+
+
+def summary_path(session_dir: Path) -> Path:
+    session_dir = Path(session_dir)
+    return session_dir / f"{session_dir.name}{SUMMARY_SUFFIX}"
+
+
+def summary_info(session_dir: Path) -> dict:
+    """Итоги встречи: путь к файлу (None — файла нет) и состояние: queued | running | done | error | skipped | None."""
+    session_dir = Path(session_dir)
+    md = summary_path(session_dir)
+    st = read_json(session_dir / SUMMARY_STATE, {}) or {}
+    state = st.get("state")
+    if state == "running" and _summary_stale(st):
+        # процесс убили (не хватило памяти, kill) — иначе встреча навсегда осталась бы «пишутся» без кнопки повтора
+        state, st = "error", {"message": "работа над итогами прервалась"}
+    if (session_dir / SUMMARY_MARKER).exists() and state != "running":
+        state = "queued"
+    elif state in (None, "done") and md.exists():
+        state = "done"                       # файл мог написать и не движок (например, Claude в чате)
+    elif state == "done":
+        state = None                         # файл убрали руками
+    return {"path": str(md) if md.exists() else None, "state": state,
+            "message": st.get("message", "") if state in ("running", "error", "skipped") else ""}
+
+
+def _summary_stale(st: dict) -> bool:
+    try:
+        return time.time() - datetime.fromisoformat(st.get("updated_at") or "").timestamp() > SUMMARY_STALE_S
+    except (TypeError, ValueError):
+        return True
 
 
 def request_transcription(session_dir: Path) -> Path:

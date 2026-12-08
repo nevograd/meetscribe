@@ -43,6 +43,14 @@ func selftest() -> Int32 {
         print("  \(m.selected ? "●" : "○") \(m.title) — \(m.sizeText) — \(m.isVerified ? "проверена" : "не проверена") — \(m.checkText())"
               + (m.blocker.map { " — \($0)" } ?? ""))
     }
+    if let s = modelList.summary {
+        print("итоги встречи: \(s.enabled ? "пишутся после каждой встречи" : "выключены"), способ \(s.backend)" + (s.warning.map { " — \($0)" } ?? ""))
+        for b in s.backends {
+            print("  \(b.selected ? "●" : "○") \(b.title) — \(b.ready ? "готов" : "не готов") — \(b.statusText)")
+        }
+    } else {
+        print("итоги встречи: движок не отдал настройки")
+    }
     let voices = EngineCLI.run(engine, ["voices", "list", "--json"])
     guard let people = voices.decode(PeopleList.self) else {
         print("meetscribe voices list --json: ОШИБКА (код \(voices.code)): \(voices.failure)")

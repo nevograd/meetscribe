@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from . import minutes
 from .render import LOW_SPEECH_S, render_txt, resolve_key, speaker_counts, summary
 from .status import read_status, write_status
 from .util import nfc, read_json, write_json_atomic, write_text_atomic
@@ -82,7 +83,11 @@ def name_speaker(
         warnings.append("для этого спикера нет отпечатка: имя проставлено только в стенограмме")
 
     info = meeting["speakers"][key]
+    old_label = minutes.label(meeting["speakers"], key)
     info.update({"name": name, "status": "named", "candidate": None, "score": None})
     write_json_atomic(meeting_path, meeting)
     redraw(session_dir, meeting, min_person_speech_s)
-    return {"speaker": key, "name": name, "samples_in_db": samples, "warnings": warnings}
+    # в уже написанных итогах встречи «Спикер 2» тоже становится именем
+    summary_updated = minutes.rename_in_file(session_dir, old_label, name)
+    return {"speaker": key, "name": name, "samples_in_db": samples, "warnings": warnings,
+            "summary_updated": summary_updated}

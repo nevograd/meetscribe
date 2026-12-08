@@ -320,6 +320,53 @@ def test_download_reports_progress_and_cleans_up(tmp_path):
     assert calls == [(1000, 1000)]
 
 
+CANCEL_DRIVER = """
+import sys, time, types
+from concurrent.futures import ThreadPoolExecutor
+
+# Подставная библиотека скачивания: как настоящая, качает несколькими рабочими потоками, и те не слышат отмену.
+hub, consts = types.ModuleType("huggingface_hub"), types.ModuleType("huggingface_hub.constants")
+def snapshot_download(repo, allow_patterns=None, cache_dir=None):
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(time.sleep, [60, 60]))
+hub.snapshot_download, hub.constants = snapshot_download, consts
+sys.modules["huggingface_hub"], sys.modules["huggingface_hub.constants"] = hub, consts
+
+from meetscribe import modelstore
+modelstore._remote_bytes = lambda repo: 1000
+from meetscribe.cli import main
+sys.exit(main(["--config", sys.argv[1], "models", "download", "gigaam", "--progress-json"]))
+"""
+
+
+def test_cancelled_download_exits_at_once_even_if_library_threads_keep_working(cfg, tmp_path):
+    """«Отмена» = SIGTERM процессу скачивания: он обязан выйти сразу, а не ждать потоки библиотеки (иначе окно
+    настроек остаётся в «Скачивается…», а процесс докачивает уже удалённые файлы)."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    driver = tmp_path / "driver.py"
+    driver.write_text(CANCEL_DRIVER, encoding="utf-8")
+    env = {**os.environ, "HF_HUB_CACHE": str(tmp_path / "cache"), "PYTHONUNBUFFERED": "1"}
+    p = subprocess.Popen([sys.executable, str(driver), str(cfg.root / "config.toml")], env=env, text=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        first = json.loads(p.stdout.readline())
+        assert first["phase"] == "download" and first["total"] == 1000 * len(get_spec("gigaam").repos)
+        time.sleep(0.3)                                             # рабочие потоки уже заняты
+        t0 = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=15)
+    finally:
+        if p.poll() is None:
+            p.kill()
+    assert p.returncode == 130 and time.monotonic() - t0 < 10
+    assert json.loads(out.strip().splitlines()[-1])["phase"] == "cancelled"
+
+
 def test_download_failure_and_cancel(tmp_path):
     cache = tmp_path / "hub"
     spec = get_spec("parakeet")
