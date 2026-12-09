@@ -126,6 +126,19 @@ def test_meeting_in_first_app_records_its_sound(tmp_path):
     assert e.rec.bundles == ["ru.example.calls"] and e.w.current_app == "Созвон"
 
 
+def test_log_names_the_window_taken_for_a_meeting(tmp_path):
+    """Ложный старт разбирают по журналу: в нём заголовок, размер и слой окна, сочтённого встречей
+    (главное окно и окна других приложений туда не попадают)."""
+    cfg = two(tmp_path)
+    e = Env(cfg)
+    lines = []
+    e.w.log = lines.append
+    e.wins = [win("Созвон"), win("Чаты (3)", w=1400, h=900, on=False), standup_win()]
+    e.tick(2)
+    assert e.w.current_app == "Созвон"
+    assert "окно встречи: «Чаты (3)» 1400x900, слой 0, скрыто" in lines
+
+
 def test_disabled_app_does_not_start_recording(tmp_path):
     cfg = two(tmp_path)
     cfg.app_by_key("standup").enabled = False

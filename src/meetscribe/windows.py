@@ -68,8 +68,14 @@ def screen_capture_allowed() -> bool | None:
         return None
 
 
-def window_matches(w: WinInfo, app: AppCfg) -> bool:
+def window_matches(w: WinInfo, app: AppCfg, need_title: bool = True) -> bool:
+    """Окно встречи по правилу приложения. Окно без заголовка встречей не бывает (need_title): у приложений на
+    Chromium есть скрытые служебные окна без заголовка (например, 500x500 на слое 0), и с правилом «всё, кроме
+    главного окна» такое окно начинало запись без звонка и не давало ей кончиться. need_title=False — только
+    для проверки «заголовки не видны» (нет «Записи экрана»)."""
     if app.owner_name and app.owner_name.lower() not in w.owner.lower():
+        return False
+    if need_title and not w.title.strip():
         return False
     if app.layer >= 0 and w.layer != app.layer:
         return False
