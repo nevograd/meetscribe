@@ -139,6 +139,23 @@ def test_log_names_the_window_taken_for_a_meeting(tmp_path):
     assert "окно встречи: «Чаты (3)» 1400x900, слой 0, скрыто" in lines
 
 
+def test_manual_stop_logs_the_window_that_held_the_recording(tmp_path):
+    """Запись не кончилась сама, и её остановили руками: в журнале — какое окно всё ещё считалось встречей."""
+    cfg = two(tmp_path)
+    e = Env(cfg)
+    lines = []
+    e.w.log = lines.append
+    e.wins = [win("Созвон"), win("Встреча"), win("Подсказка", w=450, h=1440, on=False)]
+    e.tick(2)
+    e.wins = [win("Созвон"), win("Подсказка", w=450, h=1440, on=False)]
+    e.tick(20)
+    assert e.w.recording
+    e.w.command("stop")
+    e.tick()
+    assert not e.w.recording
+    assert "окно встречи ещё на месте: «Подсказка» 450x1440, слой 0, скрыто" in lines
+
+
 def test_disabled_app_does_not_start_recording(tmp_path):
     cfg = two(tmp_path)
     cfg.app_by_key("standup").enabled = False

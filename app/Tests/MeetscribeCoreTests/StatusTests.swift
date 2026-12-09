@@ -49,6 +49,10 @@ import Testing
         #expect(notice(#"{"state":"recording","event":"levels_ok","data":{"session":"s"}}"#) == nil)
         #expect(notice(#"{"state":"idle","event":"recording_stopped","data":{"session":"s","result":"recorded"}}"#) == nil)
         #expect(notice(#"{"state":"idle","event":"recording_stopped","data":{"session":"s","result":"deleted"}}"#)?.kind == .recordingDeleted)
+        // обе дорожки молчат: запись остановлена, хотя окно встречи осталось
+        let quiet = notice(#"{"state":"idle","event":"silence_stop","data":{"session":"s","silent_s":610,"window_left":true}}"#)
+        #expect(quiet?.kind == .silenceStopped && quiet?.title == "Запись остановлена" && quiet?.session == "s")
+        #expect(quiet?.body.hasPrefix("Обе дорожки молчат 10 мин") == true)
         let err = notice(#"{"state":"error","message":"нет разрешения","event":"error","data":{"code":"screen_recording","message":"нет разрешения «Запись экрана»"}}"#)
         #expect(err?.kind == .error && err?.body == "нет разрешения «Запись экрана»")
         #expect(notice(#"{"state":"idle","event":"processing_failed","data":{"session":"s","message":"GatedRepoError"}}"#)?.body == "s: GatedRepoError")
