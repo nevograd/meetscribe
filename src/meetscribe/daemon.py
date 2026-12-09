@@ -190,7 +190,7 @@ def run(cfg: Config, status_json: bool = False) -> int:
         log=rep.log, event=rep.event,
         paused=lambda: not cfg.watch.auto_record or control.paused_until() is not None,
         measure_levels=session_levels, discard=move_to_trash, screen_ok=screen_capture_allowed,
-        track_sizes=track_sizes,
+        track_sizes=track_sizes, silence_levels=session_levels,
     )
     jobs = JobRunner(log=rep.log, stdout=sys.stderr if status_json else None)
     # Итоги встречи пишет свой процесс, по одному и не одновременно с обработкой: заявки — файлы в папках сессий.

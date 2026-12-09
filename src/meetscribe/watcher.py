@@ -16,6 +16,10 @@
 Зависание захвата: рекордер жив, но файл хотя бы одной дорожки перестал расти (`[watch] hang_after_s`).
 Такая запись молча теряет встречу, поэтому Watcher останавливает рекордер, сохраняет записанную часть
 как обычную сессию и сразу начинает новую. Склейки частей нет: у встречи будет две стенограммы.
+
+Тишина: обе дорожки молчат дольше `[watch] silence_stop_s` (10 мин) — запись останавливается, даже если окно
+встречи осталось (служебное окно приложения, которое правило по ошибке считает встречей, держало бы запись часами).
+После такой остановки автозапись придерживается, как после stop: иначе то же окно сразу начало бы новую запись.
 """
 from __future__ import annotations
 
@@ -39,6 +43,8 @@ class Watcher:
     STABLE_AFTER_S = 60.0                 # запись, прожившая столько, обнуляет счёт перезапусков подряд
     HANG_GIVE_UP_COOLDOWN_S = 300.0       # зависания подряд исчерпали перезапуски — следующая попытка через столько
     SCREEN_CHECK_EVERY_S = 30.0
+    SILENCE_CHECK_EVERY_S = 30.0          # как часто мерить тишину; каждый замер берёт звук с прошлого замера
+    SILENCE_MARGIN_S = 5.0                # и ещё столько секунд — чтобы соседние замеры перекрывались
 
     def __init__(
         self,
@@ -55,6 +61,7 @@ class Watcher:
         discard: Callable[[Path], object] | None = None,
         screen_ok: Callable[[], bool | None] | None = None,
         track_sizes: Callable[[Path], dict] | None = None,
+        silence_levels: Callable[[Path, float], dict] | None = None,
     ):
         self.cfg = cfg
         self.list_windows = list_windows
@@ -69,6 +76,9 @@ class Watcher:
         self.discard = discard                # убрать папку сессии в корзину
         self.screen_ok = screen_ok            # есть ли разрешение «Запись экрана»
         self.track_sizes = track_sizes        # папка сессии -> {"mic": байт | None, "system": ...}; None — не следить
+        self.silence_levels = silence_levels  # (папка сессии, секунд с конца) -> пики {"mic": дБ | None, ...}; None — не следить
+        self._silent_since: float | None = None
+        self._silence_checked = 0.0
         self._sizes: dict[str, int] = {}
         self._grew_at: dict[str, float] = {}
         self.state = "idle"
@@ -165,6 +175,15 @@ class Watcher:
         title = w.title if len(w.title) <= 80 else w.title[:79] + "…"
         return f"«{title}» {w.width}x{w.height}, слой {w.layer}" + ("" if w.on_screen else ", скрыто")
 
+    def _meeting_windows(self, app: AppCfg | None) -> list[WinInfo]:
+        """Окна приложения, которые сейчас подходят под его правило, — для журнала."""
+        if app is None:
+            return []
+        return [w for w in self._wins if app.owner_name.lower() in w.owner.lower() and window_matches(w, app)]
+
+    def _describe_windows(self, wins: list[WinInfo]) -> str:
+        return "; ".join(self.describe_window(w) for w in wins[:5])
+
     def _pick_app(self) -> AppCfg | None:
         """Чей звук писать при ручном старте без окна встречи: первое включённое приложение, у которого сейчас
         есть хоть одно окно (оно запущено), иначе просто первое включённое."""
@@ -247,6 +266,8 @@ class Watcher:
             self._on_hang(now, present, stalled)
             return
         self._check_levels(now)
+        if self._check_silence(now):
+            return
         if not self._manual and now - self._last_seen >= self.cfg.watch.stop_after_s:
             self._finish("окно встречи закрыто", now)
         elif now - self._started >= self.cfg.watch.max_duration_s:
@@ -283,17 +304,18 @@ class Watcher:
         self._manual = manual
         self._levels_done = False
         self._sizes, self._grew_at = {}, {}
+        self._silent_since, self._silence_checked = None, now
         self.started_at = self.wall().astimezone().isoformat(timespec="seconds")
         self._clear_problem("recorder")
         # pid рекордера нужен, чтобы после аварии движка найти и остановить осиротевший рекордер (daemon.recover)
         write_status(self.session_dir, "recording", "идёт запись", app=app.title,
                      recorder_pid=getattr(getattr(self.recorder, "proc", None), "pid", None))
         self.log(f"запись началась: {name}, приложение «{app.title}»" + (" (вручную)" if manual else ""))
-        matched = [w for w in self._wins if app.owner_name.lower() in w.owner.lower() and window_matches(w, app)]
+        matched = self._meeting_windows(app)
         if matched:
             # Какое окно сочтено встречей: без этой строки ложный старт (например, главное окно сменило
             # заголовок) по журналу не разобрать — заголовки видны только процессу с «Записью экрана».
-            self.log("окно встречи: " + "; ".join(self.describe_window(w) for w in matched[:5]))
+            self.log("окно встречи: " + self._describe_windows(matched))
         self.notify("meetscribe", "Запись встречи началась")
         self.event("recording_started", {"session": name, "manual": manual, "app": app.title})
 
@@ -336,6 +358,9 @@ class Watcher:
                                          "result": result, "trash": str(trash) if trash else None})
 
     def _user_stop(self, cmd: str, now: float) -> None:
+        still = self._meeting_windows(self._app)
+        if still:       # запись не кончилась сама: какое окно её держало
+            self.log("окно встречи ещё на месте: " + self._describe_windows(still))
         if cmd == "discard":
             self._finish("запись отменена пользователем", now, discard=True)
         else:
@@ -422,6 +447,43 @@ class Watcher:
             self.event("system_silent", {"session": name, "peak_db": system})
         if ok:
             self.event("levels_ok", {"session": name, "mic_db": mic, "system_db": system})
+
+    def _check_silence(self, now: float) -> bool:
+        """Обе дорожки молчат дольше `[watch] silence_stop_s` — остановить запись. True — остановлена.
+
+        Тишина — те же пороги, что у проверки в начале записи: мёртвый микрофон (пик не выше −80 дБ) и тишина
+        в звуке приложения (не выше −60 дБ). Живой микрофон даже в пустой комнате шумит громче, поэтому
+        запись с работающим микрофоном так не остановится; дорожка, по которой нет данных, тишиной не считается."""
+        limit = self.cfg.watch.silence_stop_s
+        if limit <= 0 or self.silence_levels is None or self.session_dir is None:
+            return False
+        span = now - self._silence_checked
+        if span < self.SILENCE_CHECK_EVERY_S:
+            return False
+        window_start, self._silence_checked = self._silence_checked, now
+        try:
+            lv = self.silence_levels(self.session_dir, span + self.SILENCE_MARGIN_S)
+        except Exception as e:  # noqa: BLE001 - наблюдение не должно ронять запись
+            self.log(f"не удалось измерить уровни дорожек: {e}")
+            return False
+        mic, system = lv.get("mic"), lv.get("system")
+        if mic is None or system is None or mic > MIC_SILENCE_DB or system > SYSTEM_SILENCE_DB:
+            self._silent_since = None
+            return False
+        if self._silent_since is None:
+            self._silent_since = window_start
+        silent = now - self._silent_since
+        if silent < limit:
+            return False
+        name, still = self.current_session, self._meeting_windows(self._app)
+        minutes = f"{silent / 60:.0f} мин"
+        self.log(f"обе дорожки молчат {minutes} — останавливаю запись"
+                 + (f"; окно встречи ещё на месте: {self._describe_windows(still)}" if still else ""))
+        self._finish(f"тишина на обеих дорожках {minutes}", now)
+        self._hold, self._hold_absent_since = True, None
+        self.notify("meetscribe: запись остановлена", f"Обе дорожки молчат {minutes}")
+        self.event("silence_stop", {"session": name, "silent_s": round(silent), "window_left": bool(still)})
+        return True
 
     def shutdown(self) -> None:
         if self.state == "recording":

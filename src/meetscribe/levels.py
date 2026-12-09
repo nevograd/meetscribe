@@ -84,6 +84,7 @@ def track_sizes(session_dir: Path) -> dict[str, int | None]:
     return out
 
 
-def session_levels(session_dir: Path) -> dict[str, float | None]:
+def session_levels(session_dir: Path, tail_s: float = 120.0) -> dict[str, float | None]:
+    """Пики обеих дорожек по последним tail_s секундам: {"mic": дБ | None, "system": ...}."""
     session_dir = Path(session_dir)
-    return {t: peak_db(session_dir / f"{t}.wav") for t in ("mic", "system")}
+    return {t: peak_db(session_dir / f"{t}.wav", tail_s) for t in ("mic", "system")}

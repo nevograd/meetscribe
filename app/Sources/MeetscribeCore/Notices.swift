@@ -3,7 +3,7 @@ import Foundation
 /// Уведомление, которое оболочка показывает по событию движка.
 public struct Notice: Equatable, Sendable {
     public enum Kind: String, Sendable {
-        case recordingStarted, micSilent, systemSilent, transcriptReady, summaryReady, recordingDeleted, error
+        case recordingStarted, micSilent, systemSilent, silenceStopped, transcriptReady, summaryReady, recordingDeleted, error
     }
 
     public var kind: Kind
@@ -44,6 +44,11 @@ public struct Notice: Equatable, Sendable {
         case "system_silent":
             return Notice(kind: .systemSilent, title: "Не слышно собеседников",
                           body: "В звуке встречи тишина. Если пока никто не говорил — это нормально.", session: session)
+        case "silence_stop":
+            let minutes = (d["silent_s"]?.int ?? 600) / 60
+            return Notice(kind: .silenceStopped, title: "Запись остановлена",
+                          body: "Обе дорожки молчат \(minutes) мин — похоже, встреча кончилась. Записанное пойдёт "
+                              + "в обработку. Если встреча ещё идёт — «Записать сейчас».", session: session)
         case "processing_done":
             let unknown = d["unknown_speakers"]?.int ?? 0
             return Notice(kind: .transcriptReady, title: "Стенограмма готова",

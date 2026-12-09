@@ -29,7 +29,7 @@ from test_watcher import FakeRecorder, win
 
 
 class Env:
-    def __init__(self, cfg, levels=None, screen_ok=None):
+    def __init__(self, cfg, levels=None, screen_ok=None, silence=None):
         self.t = 0.0
         self.wins = []
         self.notes = []
@@ -37,6 +37,8 @@ class Env:
         self.paused = False
         self.trashed = []
         self.levels = levels
+        self.silence = silence                   # пики дорожек для слежения за тишиной; None — не следить
+        self.tails = []                          # сколько секунд с конца просил каждый замер тишины
         self.rec = FakeRecorder(cfg)
         self.w = Watcher(
             cfg, lambda: self.wins, self.rec, clock=lambda: self.t,
@@ -44,7 +46,12 @@ class Env:
             log=lambda s: None, event=lambda k, d: self.events.append((k, d)),
             paused=lambda: self.paused, measure_levels=(lambda sd: self.levels) if levels is not None else None,
             discard=self._discard, screen_ok=screen_ok,
+            silence_levels=self._silence if silence is not None else None,
         )
+
+    def _silence(self, sd, tail_s):
+        self.tails.append(tail_s)
+        return self.silence
 
     def _discard(self, sd):
         dst = sd.with_name(sd.name + ".trashed")
@@ -294,6 +301,70 @@ def test_silent_system_and_ok_levels(cfg):
     assert "mic_silent" in e3.kinds()
 
 
+# -- тишина на обеих дорожках ----------------------------------------------------------------
+
+QUIET = {"mic": -120.0, "system": -120.0}
+
+
+def test_silence_stops_recording_held_by_a_leftover_window(cfg):
+    """Встреча кончилась, а служебное окно приложения осталось и подходит под правило: без слежения за тишиной
+    запись шла бы, пока её не остановят руками. После остановки по тишине то же окно новую запись не начинает."""
+    e = Env(cfg, silence={"mic": -30.0, "system": -12.0})
+    e.wins = [win(), win("Уведомления", w=450, h=1440, on=False)]
+    e.tick(2)
+    assert e.w.recording
+    e.tick(300)                                  # 10 мин встречи со звуком
+    e.wins = e.wins[1:]                          # окно звонка закрылось, служебное осталось
+    e.silence = dict(QUIET)
+    e.tick(290)                                  # 9 мин 40 с тишины — ещё пишем
+    assert e.w.recording
+    e.tick(15)                                   # 10 мин с последнего замера, где был звук
+    assert not e.w.recording
+    stopped = [d for k, d in e.events if k == "recording_stopped"][-1]
+    assert stopped["result"] == "recorded" and stopped["reason"] == "тишина на обеих дорожках 10 мин"
+    assert e.events[-1] == ("silence_stop", {"session": "2026-12-04_1100", "silent_s": 600, "window_left": True})
+    assert read_status(cfg.recordings_dir / "2026-12-04_1100")["state"] == "recorded"
+    assert set(e.tails) == {35.0}                # замер раз в 30 с, с перекрытием 5 с
+    e.tick(60)                                   # служебное окно на месте — новая запись не начинается
+    assert not e.w.recording and len(e.rec.started) == 1
+    e.wins = []
+    e.tick(6)
+    e.wins = [win()]
+    e.tick(2)                                    # следующая встреча записывается как обычно
+    assert e.w.recording and len(e.rec.started) == 2
+
+
+def test_sound_resets_silence_and_live_mic_or_missing_track_is_not_silence(cfg):
+    e = Env(cfg, silence=dict(QUIET))
+    e.wins = [win()]
+    e.tick(2)
+    e.tick(270)                                  # 9 мин тишины
+    e.silence = {"mic": -120.0, "system": -35.0}     # кто-то заговорил — счёт заново
+    e.tick(15)
+    e.silence = dict(QUIET)
+    e.tick(270)                                  # снова 9 мин
+    assert e.w.recording
+    e.silence = {"mic": -45.0, "system": -120.0}     # живой микрофон шумит громче порога
+    e.tick(600)
+    assert e.w.recording
+    e.silence = {"mic": None, "system": -120.0}      # данных по дорожке нет — это не тишина
+    e.tick(600)
+    assert e.w.recording and "silence_stop" not in e.kinds()
+
+
+def test_silence_stops_manual_recording_and_can_be_turned_off(cfg):
+    e = Env(cfg, silence=dict(QUIET))
+    e.w.command("record-now")
+    e.tick(310)
+    assert not e.w.recording and e.events[-1][0] == "silence_stop" and e.events[-1][1]["window_left"] is False
+
+    cfg.watch.silence_stop_s = 0
+    e2 = Env(cfg, silence=dict(QUIET))
+    e2.wins = [win()]
+    e2.tick(1000)
+    assert e2.w.recording and not e2.tails
+
+
 def _raw_wav(path, fmt_tag, bits, channels, payload, data_size=0):
     """WAV с нулевой длиной данных в заголовке — как у файла, который ещё пишется."""
     fmt = struct.pack("<HHIIHH", fmt_tag, channels, 16000, 16000 * channels * bits // 8, channels * bits // 8, bits)
@@ -321,6 +392,11 @@ def test_peak_db(tmp_path):
     sd.mkdir()
     make_wav(sd / "mic.wav", 0.5, silent=True)
     assert session_levels(sd) == {"mic": -120.0, "system": None}
+    # tail_s — сколько секунд с конца: громкое начало в замер последних 0,25 с не попадает
+    _raw_wav(sd / "mic.wav", 1, 16, 1, struct.pack("<8000h", *[16000] * 8000) + bytes(16000))
+    _raw_wav(sd / "system.wav", 3, 32, 2, bytes(16000 * 8))
+    assert session_levels(sd, tail_s=0.25) == {"mic": -120.0, "system": -120.0}
+    assert session_levels(sd)["mic"] > -7
 
 
 # -- файлы управления -----------------------------------------------------------------------
