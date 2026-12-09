@@ -144,11 +144,13 @@ class Watcher:
         found, untitled = None, False
         for app in self.cfg.active_apps:
             own = [w for w in wins if app.owner_name.lower() in w.owner.lower()]
-            if not any(window_matches(w, app) for w in own):
+            if not any(window_matches(w, app, need_title=False) for w in own):
                 continue
             if not any(w.title for w in own):
                 untitled = True                 # у этого приложения заголовки не видны — ему не верим
                 continue
+            if not any(window_matches(w, app) for w in own):
+                continue                        # под правило подошли только окна без заголовка — служебные
             if found is None or (self._app is not None and app.key == self._app.key):
                 found = app
         if not self._screen_allowed or (untitled and found is None):
@@ -157,6 +159,11 @@ class Watcher:
             return None, True
         self._clear_problem("screen_recording", "windows")
         return found, False
+
+    @staticmethod
+    def describe_window(w: WinInfo) -> str:
+        title = w.title if len(w.title) <= 80 else w.title[:79] + "…"
+        return f"«{title}» {w.width}x{w.height}, слой {w.layer}" + ("" if w.on_screen else ", скрыто")
 
     def _pick_app(self) -> AppCfg | None:
         """Чей звук писать при ручном старте без окна встречи: первое включённое приложение, у которого сейчас
@@ -282,6 +289,11 @@ class Watcher:
         write_status(self.session_dir, "recording", "идёт запись", app=app.title,
                      recorder_pid=getattr(getattr(self.recorder, "proc", None), "pid", None))
         self.log(f"запись началась: {name}, приложение «{app.title}»" + (" (вручную)" if manual else ""))
+        matched = [w for w in self._wins if app.owner_name.lower() in w.owner.lower() and window_matches(w, app)]
+        if matched:
+            # Какое окно сочтено встречей: без этой строки ложный старт (например, главное окно сменило
+            # заголовок) по журналу не разобрать — заголовки видны только процессу с «Записью экрана».
+            self.log("окно встречи: " + "; ".join(self.describe_window(w) for w in matched[:5]))
         self.notify("meetscribe", "Запись встречи началась")
         self.event("recording_started", {"session": name, "manual": manual, "app": app.title})
 

@@ -194,12 +194,30 @@ def test_empty_titles_do_not_start_recording(cfg):
     assert e.w.recording and e.w.problem is None and "error_cleared" in e.kinds()
 
 
-def test_untitled_service_window_next_to_titled_ones_is_fine(cfg):
+def test_untitled_service_window_is_not_a_meeting(cfg):
+    """Скрытое служебное окно без заголовка рядом с главным (так было 09.12.2026: 500x500, слой 0) —
+    не встреча и не «слепота»: запись не начинается, ошибки нет."""
     cfg.apps[0].exclude_title_regex = "^Созвон$"
     e = Env(cfg)
-    e.wins = [win(title="Созвон"), win(title="", w=2289, h=1186)]   # так выглядит демонстрация экрана
+    e.wins = [win(title="Созвон"), win(title="", w=500, h=500, on=False)]
+    e.tick(5)
+    assert not e.w.recording and not e.rec.started and e.w.problem is None
+
+
+def test_screen_sharing_keeps_recording_and_service_window_does_not_hold_it(cfg):
+    """Демонстрация экрана: окно звонка скрыто, но с заголовком, рядом служебные окна без заголовка — запись
+    идёт. Звонок закрыт, служебное окно осталось — запись кончается, как при закрытом окне встречи."""
+    cfg.apps[0].exclude_title_regex = "^Созвон$"
+    e = Env(cfg)
+    e.wins = [win(title="Созвон"), win(title="Встреча")]
     e.tick(2)
+    assert e.w.recording
+    e.wins = [win(title="Созвон"), win(title="Встреча", on=False), win(title="", w=2289, h=1186)]
+    e.tick(10)
     assert e.w.recording and e.w.problem is None
+    e.wins = [win(title="Созвон"), win(title="", w=500, h=500, on=False)]
+    e.tick(6)                                    # stop_after_s = 10
+    assert not e.w.recording and e.events[-1][0] == "recording_stopped"
 
 
 def test_no_meeting_app_configured_blocks_autostart(cfg):

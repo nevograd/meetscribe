@@ -65,6 +65,8 @@ def test_window_rule(cfg):
     assert not window_matches(win(owner="Safari"), app)
     assert not window_matches(win(w=100), app)
     assert not window_matches(win(layer=25), app)
+    assert not window_matches(win(""), app) and not window_matches(win("  "), app)   # служебное окно без заголовка
+    assert window_matches(win(""), app, need_title=False)
     app.title_regex = "встреча|звонок"
     assert window_matches(win("Звонок с Иваном"), app)
     assert not window_matches(win("Главная"), app)
