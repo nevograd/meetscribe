@@ -373,6 +373,19 @@ def cmd_models(cfg: Config, args) -> int:
     return 0
 
 
+def cmd_trash(cfg: Config, args) -> int:
+    """Встречу или только её аудио — в Корзину (пункты «Удалить встречу» и «Удалить все аудио» в меню приложения)."""
+    from .removal import RemovalError, trash_audio, trash_meeting
+    from .util import nfc
+    try:
+        res = (trash_audio if args.audio else trash_meeting)(cfg.recordings_dir, nfc(args.session))
+    except RemovalError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
 def cmd_cleanup(cfg: Config, args) -> int:
     """Сырые дорожки, срок хранения которых вышел. Без --delete только показывает."""
     from . import retention
@@ -559,6 +572,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--days", type=int, default=None, help="срок вместо [output] raw_keep_days")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_cleanup)
+    p = sub.add_parser("trash", help="убрать встречу (или только её аудио) в Корзину — чтобы освободить место")
+    p.add_argument("session")
+    p.add_argument("--audio", action="store_true",
+                   help="только аудио: дорожки, mp3, фрагменты; стенограмма и итоги остаются")
+    p.set_defaults(fn=cmd_trash)
     p = sub.add_parser("compare", help="прогнать модели распознавания по одной записи (тексты в <сессия>/compare/)")
     p.add_argument("session")
     p.add_argument("--models", default="", help="через запятую; по умолчанию все: whisper_mlx,parakeet,gigaam")

@@ -306,6 +306,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 self?.refreshSessions()
             }
+        case .trashAudio(let session):
+            confirmRemoval(session, audioOnly: true)
+        case .trashMeeting(let session):
+            confirmRemoval(session, audioOnly: false)
         case .open(let path):
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
         case .reveal(let path):
@@ -337,6 +341,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             SystemPermissions.openSettings("Privacy_Microphone")
         case .quit:
             NSApp.terminate(nil)
+        }
+    }
+
+    /// «Удалить все аудио» / «Удалить встречу»: спросить, затем движок убирает в Корзину (он же проверяет, что можно).
+    private func confirmRemoval(_ session: String, audioOnly: Bool) {
+        let info = sessions.first { $0.session == session }
+        let prompt = RemovalPrompt.make(session: session, audioOnly: audioOnly, audioBytes: info?.audioBytes)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = prompt.title
+        alert.informativeText = prompt.body
+        alert.addButton(withTitle: prompt.button).hasDestructiveAction = true
+        alert.addButton(withTitle: "Отмена").keyEquivalent = "\u{1b}"
+        NSApp.activate(ignoringOtherApps: true)          // у приложения без значка в Dock окна сами вперёд не выходят
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let what = audioOnly ? "аудио встречи" : "встреча"
+        log.line("в Корзину: \(what) \(session)")
+        EngineCLI.async(engine, ["trash", session] + (audioOnly ? ["--audio"] : [])) { [weak self] out in
+            guard let self else { return }
+            if out.code == 0 {
+                self.log.line("убрано в Корзину: \(what) \(session)")
+            } else {
+                self.log.line("не убрано в Корзину (\(what) \(session)): \(out.failure)")
+                let fail = NSAlert()
+                fail.messageText = audioOnly ? "Аудио не удалено" : "Встреча не удалена"
+                fail.informativeText = out.failure
+                NSApp.activate(ignoringOtherApps: true)
+                fail.runModal()
+            }
+            self.refreshSessions()
         }
     }
 

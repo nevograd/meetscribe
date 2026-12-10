@@ -19,6 +19,29 @@ SUMMARY_SUFFIX = "_итоги.md"
 SUMMARY_MARKER = ".summary_requested"
 SUMMARY_STATE = ".summary.json"
 SUMMARY_STALE_S = 2 * 3600     # «итоги пишутся» дольше этого без единой отметки: процесс умер, не записав исход
+# Звук встречи, кроме сырых дорожек: фрагменты речи для окна «Кто это?» и рабочая папка недоделанной обработки.
+AUDIO_DIRS = ("clips", "_work")
+
+
+def audio_paths(session_dir: Path) -> list[Path]:
+    """Всё звуковое в папке встречи: сырые дорожки, общий mp3, фрагменты речи, рабочая папка обработки."""
+    d = Path(session_dir)
+    cands = [d / n for n in RAW_TRACKS] + [d / f"{d.name}.mp3"] + [d / n for n in AUDIO_DIRS]
+    return [p for p in cands if p.exists()]
+
+
+def disk_bytes(paths) -> int:
+    """Сколько места занимают файлы и папки (папки — со всем содержимым)."""
+    total = 0
+    for p in paths:
+        try:
+            if p.is_dir():
+                total += sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+            else:
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
 
 
 def write_status(session_dir: Path, state: str, message: str = "", **extra) -> None:
@@ -56,6 +79,7 @@ def sessions(recordings_dir: Path, limit: int | None = None) -> list[dict]:
             "low_speech_speakers": st.get("low_speech_speakers", 0),
             "txt": str(txt) if txt.exists() else None,
             "mp3": str(mp3) if mp3.exists() else None,
+            "audio_bytes": disk_bytes(audio_paths(d)),
             "summary": summ["path"],
             "summary_state": summ["state"],
             "summary_message": summ["message"],

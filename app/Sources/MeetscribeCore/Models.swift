@@ -17,6 +17,8 @@ public struct SessionInfo: Codable, Equatable, Sendable, Identifiable {
     /// Что с итогами: queued | running | done | error | skipped; nil — их не писали.
     public var summaryState: String?
     public var summaryMessage: String?
+    /// Сколько места занимает звук встречи (дорожки, mp3, фрагменты); 0 — аудио уже удалено, nil — движок не сообщил.
+    public var audioBytes: Int64?
 
     public var id: String { session }
 
@@ -27,11 +29,14 @@ public struct SessionInfo: Codable, Equatable, Sendable, Identifiable {
         case lowSpeechSpeakers = "low_speech_speakers"
         case summaryState = "summary_state"
         case summaryMessage = "summary_message"
+        case audioBytes = "audio_bytes"
     }
 
     public init(session: String, dir: String, state: String? = nil, message: String? = nil,
                 unknownSpeakers: Int? = nil, lowSpeechSpeakers: Int? = nil, txt: String? = nil, mp3: String? = nil,
-                app: String? = nil, summaryPath: String? = nil, summaryState: String? = nil, summaryMessage: String? = nil) {
+                app: String? = nil, summaryPath: String? = nil, summaryState: String? = nil, summaryMessage: String? = nil,
+                audioBytes: Int64? = nil) {
+        self.audioBytes = audioBytes
         self.app = app
         self.summaryPath = summaryPath
         self.summaryState = summaryState

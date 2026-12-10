@@ -12,6 +12,8 @@ public enum MenuAction: Equatable, Sendable {
     case who(session: String)
     /// Заявка движку «напиши итоги этой встречи»; force — переписать готовые (прежние останутся в .bak).
     case summarize(session: String, force: Bool)
+    /// В Корзину: только аудио встречи (стенограмма и итоги остаются) или папку встречи целиком. Сначала — подтверждение.
+    case trashAudio(session: String), trashMeeting(session: String)
     case open(path: String)
     case reveal(path: String)
     case openRecordings, settings, log, restartEngine
@@ -55,6 +57,30 @@ public struct Permissions: Equatable, Sendable {
     public init(screenRecording: Bool = true, microphone: Bool = true) {
         self.screenRecording = screenRecording
         self.microphone = microphone
+    }
+}
+
+/// Вопрос перед «Удалить все аудио» и «Удалить встречу». Всё уходит в Корзину — место освободится, когда её очистят.
+public struct RemovalPrompt: Equatable, Sendable {
+    public var title: String
+    public var body: String
+    public var button: String
+
+    public static func make(session: String, audioOnly: Bool, audioBytes: Int64? = nil) -> RemovalPrompt {
+        let name = SessionInfo.prettyName(session)
+        let freed = "\n\nФайлы уйдут в Корзину; место на диске освободится, когда вы её очистите."
+        if audioOnly {
+            let size = audioBytes.flatMap { $0 > 0 ? " — \(ByteFormat.text($0))" : nil } ?? ""
+            return RemovalPrompt(
+                title: "Удалить аудио встречи \(name)?",
+                body: "Удалятся обе дорожки записи, mp3 и фрагменты для «Кто это?»\(size). Стенограмма и итоги останутся, "
+                    + "но заново распознать встречу и послушать голоса в «Кто это?» будет нельзя." + freed,
+                button: "Удалить аудио")
+        }
+        return RemovalPrompt(
+            title: "Удалить встречу \(name)?",
+            body: "Удалится вся папка встречи: запись, стенограмма и итоги. Голоса, уже записанные в базу, останутся." + freed,
+            button: "Удалить встречу")
     }
 }
 
@@ -135,7 +161,25 @@ public enum MenuModel {
         children.append(MenuEntry("Показать в Finder", .reveal(path: s.dir)))
         if s.hasUnnamed { children.append(MenuEntry("Кто это?…", .who(session: s.session))) }
         if s.txt != nil { children += summaryEntries(s) }
+        children += removalEntries(s)
         return MenuEntry(s.menuTitle, children: children)
+    }
+
+    /// Освободить место: аудио встречи или всю встречу — в Корзину. Пока встреча пишется, обрабатывается или по ней
+    /// пишутся итоги, трогать её нельзя. Аудио отдельно — только у готовой стенограммы: иначе от встречи ничего не останется.
+    static func removalEntries(_ s: SessionInfo) -> [MenuEntry] {
+        let busy = s.state == "recording" || s.state == "running" || s.summaryState == "running"
+        var out: [MenuEntry] = [.separator]
+        if s.state == "done", s.txt != nil {
+            if s.audioBytes == 0 {
+                out.append(MenuEntry("Аудио удалено"))
+            } else {
+                let size = s.audioBytes.map { " (\(ByteFormat.text($0)))" } ?? ""
+                out.append(MenuEntry("Удалить все аудио\(size)…", .trashAudio(session: s.session), enabled: !busy))
+            }
+        }
+        out.append(MenuEntry("Удалить встречу…", .trashMeeting(session: s.session), enabled: !busy))
+        return out
     }
 
     /// Итоги встречи: что с ними сейчас и что можно сделать. Писать их можно только по готовой стенограмме.
