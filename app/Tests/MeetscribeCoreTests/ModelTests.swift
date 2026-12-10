@@ -84,7 +84,7 @@ import Testing
 @Suite struct Menu {
     let sessions = [
         SessionInfo(session: "2026-12-04_1426", dir: "/r/a", state: "done", message: "29 реплик, спикеров: 2, неопознано: 1, с малой речью: 1",
-                    unknownSpeakers: 1, lowSpeechSpeakers: 1, txt: "/r/a/a.txt", mp3: "/r/a/a.mp3"),
+                    unknownSpeakers: 1, lowSpeechSpeakers: 1, txt: "/r/a/a.txt", mp3: "/r/a/a.mp3", audioBytes: 1_634_000_000),
         SessionInfo(session: "2026-12-03_1530", dir: "/r/b", state: "recorded"),
     ]
 
@@ -110,8 +110,13 @@ import Testing
             "        Показать в Finder",
             "        Кто это?…",
             "        Написать итоги",
+            "        ────",
+            "        Удалить все аудио (1,6 ГБ)…",
+            "        Удалить встречу…",
             "    03.12.2026 15:30 — ждёт обработки",
             "        Показать в Finder",
+            "        ────",
+            "        Удалить встречу…",
             "Кто это?… (04.12.2026 14:26, не названо: 1)",
             "Открыть папку записей",
             "────",
@@ -121,6 +126,36 @@ import Testing
             "Выход",
         ])
         #expect(items.first { $0.title.hasPrefix("Кто это?") }?.action == .who(session: "2026-12-04_1426"))
+        let a = try #require(items.first { $0.title == "Последние встречи" }?.children[0].children)
+        #expect(a.first { $0.title.hasPrefix("Удалить все аудио") }?.action == .trashAudio(session: "2026-12-04_1426"))
+        #expect(a.last?.action == .trashMeeting(session: "2026-12-04_1426"))
+    }
+
+    @Test func removalEntries() {
+        func sub(_ s: SessionInfo) -> [String] { MenuModel.removalEntries(s).flatMap { $0.dump() } }
+        var s = SessionInfo(session: "2026-12-04_1426", dir: "/r/a", state: "done", txt: "/r/a/a.txt", audioBytes: 557_000_000)
+        #expect(sub(s) == ["────", "Удалить все аудио (557 МБ)…", "Удалить встречу…"])
+        s.audioBytes = 0                                                  // аудио уже в Корзине
+        #expect(sub(s) == ["────", "Аудио удалено  (неактивен)", "Удалить встречу…"])
+        s.audioBytes = nil                                                // движок не сообщил размер
+        #expect(sub(s) == ["────", "Удалить все аудио…", "Удалить встречу…"])
+        s.summaryState = "running"                                        // пишутся итоги — встречу не трогаем
+        #expect(sub(s) == ["────", "Удалить все аудио…  (неактивен)", "Удалить встречу…  (неактивен)"])
+        for state in ["recording", "running"] {
+            #expect(sub(SessionInfo(session: "x", dir: "/r/x", state: state)) == ["────", "Удалить встречу…  (неактивен)"])
+        }
+        // без стенограммы звук — всё, что есть у встречи: удалить можно только встречу целиком
+        #expect(sub(SessionInfo(session: "x", dir: "/r/x", state: "error", audioBytes: 10)) == ["────", "Удалить встречу…"])
+    }
+
+    @Test func removalPrompts() {
+        let audio = RemovalPrompt.make(session: "2026-12-04_1426", audioOnly: true, audioBytes: 1_634_000_000)
+        #expect(audio.title == "Удалить аудио встречи 04.12.2026 14:26?" && audio.button == "Удалить аудио")
+        #expect(audio.body.contains("— 1,6 ГБ") && audio.body.contains("Стенограмма и итоги останутся")
+                && audio.body.contains("Корзину"))
+        let meeting = RemovalPrompt.make(session: "2026-12-04_1426", audioOnly: false)
+        #expect(meeting.title == "Удалить встречу 04.12.2026 14:26?" && meeting.button == "Удалить встречу")
+        #expect(meeting.body.contains("запись, стенограмма и итоги") && meeting.body.contains("Корзину"))
     }
 
     @Test func recordingMenu() throws {
@@ -251,7 +286,9 @@ import Testing
         let json = #"[{"session": "2026-12-06_1000", "dir": "/r/a", "state": "done", "txt": "/t", "summary": "/r/a/a_итоги.md", "summary_state": "done", "summary_message": ""}, {"session": "2026-12-05_1000", "dir": "/r/b", "state": "done", "txt": "/t", "summary": null, "summary_state": null, "summary_message": ""}, {"session": "2026-12-04_1000", "dir": "/r/c", "state": "done", "txt": "/t", "summary": null, "summary_state": "queued"}, {"session": "2026-12-03_1000", "dir": "/r/d", "state": "done", "txt": "/t", "summary": null, "summary_state": "running", "summary_message": "пишу итоги"}, {"session": "2026-12-02_1000", "dir": "/r/e", "state": "done", "txt": "/t", "summary": null, "summary_state": "error", "summary_message": "программа «claude» не найдена"}, {"session": "2026-12-01_1000", "dir": "/r/f", "state": "recorded", "summary": null, "summary_state": null}]"#
         let list = try JSONDecoder().decode([SessionInfo].self, from: Data(json.utf8))
         #expect(list.map(\.summaryPath) == ["/r/a/a_итоги.md", nil, nil, nil, nil, nil])
-        let entries = list.map { MenuModel.sessionEntry($0).children }
+        // пункты до черты; после неё — «Удалить все аудио» и «Удалить встречу» (их проверяет removalEntries)
+        func head(_ s: SessionInfo) -> [MenuEntry] { Array(MenuModel.sessionEntry(s).children.prefix { !$0.isSeparator }) }
+        let entries = list.map(head)
         func titles(_ i: Int) -> [String] { entries[i].flatMap { $0.dump() } }
         #expect(titles(0) == ["Открыть стенограмму", "Открыть итоги", "Показать в Finder", "Написать итоги заново"])
         #expect(entries[0][1].action == .open(path: "/r/a/a_итоги.md"))
@@ -265,10 +302,10 @@ import Testing
         var short = list[1]
         short.summaryState = "skipped"
         short.summaryMessage = "в стенограмме 10 слов — итоги писать не из чего"
-        #expect(MenuModel.sessionEntry(short).children.last?.dump() == ["Итогов нет: в стенограмме 10 слов — итоги писать не из чего  (неактивен)"])
+        #expect(head(short).last?.dump() == ["Итогов нет: в стенограмме 10 слов — итоги писать не из чего  (неактивен)"])
         // движок прежней версии полей не отдаёт — меню просто предлагает написать итоги
         let old = try JSONDecoder().decode([SessionInfo].self, from: Data(#"[{"session": "s", "dir": "/r", "state": "done", "txt": "/t"}]"#.utf8))
-        #expect(old[0].summaryPath == nil && MenuModel.sessionEntry(old[0]).children.last?.title == "Написать итоги")
+        #expect(old[0].summaryPath == nil && head(old[0]).last?.title == "Написать итоги")
     }
 
     @Test func summaryNoticesAndStatusLine() throws {
