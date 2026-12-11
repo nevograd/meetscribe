@@ -439,3 +439,31 @@ import Testing
         #expect(back == ["Нью-Йорк", "Кавычка \"тут\"", "а/б"] && sent.contains("Нью-Йорк") && Glossary.json([]) == "[]")
     }
 }
+
+@Suite struct SettingsTabsAndTexts {
+    @Test func tabs() {
+        #expect(SettingsTab.allCases.map(\.title) == ["Запись", "Распознавание", "Итоги", "Люди", "Система"])
+        #expect(SettingsTab.named("people") == .people && SettingsTab.named("итоги") == .summary)
+        #expect(SettingsTab.named(nil) == nil && SettingsTab.named("") == nil && SettingsTab.named("нет такой") == nil)
+    }
+
+    @Test func notificationPermission() {
+        #expect(NotificationPermission.authorized.warning == nil && NotificationPermission.unavailable.warning == nil)
+        let denied = NotificationPermission.denied
+        #expect(denied.text == "запрещены" && !denied.canAsk && denied.warning?.contains("«Стенограмма готова»") == true)
+        #expect(NotificationPermission.notDetermined.canAsk && NotificationPermission.notDetermined.warning?.contains("«Разрешить…»") == true)
+    }
+
+    @Test func savedToAndSystemProblems() throws {
+        #expect(SettingsText.saved(to: "/p/config.local.toml") == "Сохранено в config.local.toml.")
+        #expect(SettingsText.saved(to: nil) == "Сохранено.")
+        let json = #"{"config": "/p/config.toml", "local_config": "/p/config.local.toml", "values": {}, "editable": [], "saved_to": "/p/config.toml"}"#
+        let snap = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(json.utf8))
+        #expect(snap.savedTo == "/p/config.toml" && snap.localConfig == "/p/config.local.toml")
+        #expect(SettingsText.systemProblems(screenRecording: true, notifications: .authorized) == nil)
+        #expect(SettingsText.systemProblems(screenRecording: true, notifications: .denied)
+                == "⚠ Уведомления выключены — подробнее на вкладке «Система».")
+        #expect(SettingsText.systemProblems(screenRecording: false, notifications: .notDetermined)
+                == "⚠ Нет разрешения «Запись экрана», уведомления выключены — подробнее на вкладке «Система».")
+    }
+}

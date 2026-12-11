@@ -169,7 +169,7 @@ def cmd_who(cfg: Config, args) -> int:
 
 def cmd_config(cfg: Config, args) -> int:
     from .config import default_config_path
-    from .config_edit import ConfigEditError, parse_value, set_value, snapshot
+    from .config_edit import ConfigEditError, parse_value, set_value, snapshot, target_file
     path = Path(args.config).expanduser() if args.config else default_config_path()
     if args.action == "get":
         print(json.dumps(snapshot(path), ensure_ascii=False))
@@ -182,7 +182,9 @@ def cmd_config(cfg: Config, args) -> int:
     except ConfigEditError as e:
         print(f"ошибка: {e}", file=sys.stderr)
         return 1
-    print(json.dumps(snapshot(path), ensure_ascii=False))
+    out = snapshot(path)
+    out["saved_to"] = str(target_file(path, args.key))          # окно настроек пишет, в какой файл ушло
+    print(json.dumps(out, ensure_ascii=False))
     return 0
 
 

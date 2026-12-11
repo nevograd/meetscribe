@@ -68,7 +68,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         windows.onDataChanged = { [weak self] in self?.refreshSessions() }
         windows.onSettingsChanged = { [weak self] in self?.settingsChanged() ?? "" }
         windows.notifications = { [weak self] done in
-            if let self { self.notifier.authorizationText(done) } else { done("") }
+            if let self { self.notifier.permission(done) } else { done(.unknown) }
+        }
+        windows.askNotifications = { [weak self] done in
+            if let self { self.notifier.requestPermission(done) } else { done(.unknown) }
         }
         if !quiet { requestPermissions() }
 

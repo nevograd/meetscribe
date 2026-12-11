@@ -41,6 +41,9 @@ class Watcher:
     START_RETRY_COOLDOWN_S = 30.0
     HANG_STOP_TIMEOUT_S = 2.0             # зависшему рекордеру на SIGINT даём мало: каждая секунда — потерянная речь
     STABLE_AFTER_S = 60.0                 # запись, прожившая столько, обнуляет счёт перезапусков подряд
+    # Первые секунды записи порог зависания не меньше этого: рекордер ждёт первый кадр звука до 5 с, а холодный
+    # старт бывает дольше. Дальше файлы растут раз в 0,2 с, и хватает короткого `[watch] hang_after_s`.
+    HANG_START_GRACE_S = 15.0
     HANG_GIVE_UP_COOLDOWN_S = 300.0       # зависания подряд исчерпали перезапуски — следующая попытка через столько
     SCREEN_CHECK_EVERY_S = 30.0
     SILENCE_CHECK_EVERY_S = 30.0          # как часто мерить тишину; каждый замер берёт звук с прошлого замера
@@ -386,6 +389,8 @@ class Watcher:
         limit = self.cfg.watch.hang_after_s
         if self.track_sizes is None or limit <= 0 or self.session_dir is None:
             return {}
+        if now - self._started < self.HANG_START_GRACE_S:
+            limit = max(limit, self.HANG_START_GRACE_S)
         try:
             sizes = self.track_sizes(self.session_dir)
         except Exception as e:  # noqa: BLE001 - наблюдение не должно ронять запись

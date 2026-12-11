@@ -10,7 +10,9 @@ import SwiftUI
 final class SettingsModel: ObservableObject {
     private let config: EngineConfig
     let logPath: String
-    private let notifications: (@escaping @MainActor (String) -> Void) -> Void
+    private let notifications: (@escaping @MainActor (NotificationPermission) -> Void) -> Void
+    /// «Разрешить…» у уведомлений: задаёт окно, которое создало модель (в самопроверке его нет).
+    var askNotificationsHandler: ((@escaping @MainActor (NotificationPermission) -> Void) -> Void)?
     /// Настройка изменена: движок должен перечитать конфиг. Возвращает текст о том, когда это случится.
     private let onChanged: () -> String
 
@@ -28,7 +30,9 @@ final class SettingsModel: ObservableObject {
     @Published var loginNote: String?
     @Published var screenOK = false
     @Published var micText = ""
-    @Published var notifyText = ""
+    @Published var notify: NotificationPermission = .unknown
+    /// Открытая вкладка. MEETSCRIBE_SETTINGS_TAB — только для проверки: какую вкладку показать на снимке.
+    @Published var tab: SettingsTab = SettingsTab.named(ProcessInfo.processInfo.environment["MEETSCRIBE_SETTINGS_TAB"]) ?? .record
     /// Показан ли вопрос «точно удалять сырые дорожки?». Держим в модели, а не в @State: с одними
     /// Command Line Tools макрос @State не собирается (нет плагина SwiftUIMacros).
     @Published var confirmDeleteRaw = false
@@ -87,7 +91,7 @@ final class SettingsModel: ObservableObject {
     static let nextRunNote = "Действует со следующей обработки; встреча, которая обрабатывается сейчас, доделается по-старому."
 
     init(config: EngineConfig, logPath: String, downloads: ModelDownloads,
-         notifications: @escaping (@escaping @MainActor (String) -> Void) -> Void, onChanged: @escaping () -> String) {
+         notifications: @escaping (@escaping @MainActor (NotificationPermission) -> Void) -> Void, onChanged: @escaping () -> String) {
         self.config = config
         self.logPath = logPath
         self.downloads = downloads
@@ -107,7 +111,41 @@ final class SettingsModel: ObservableObject {
     }
 
     func set(_ key: String, _ value: String) {
-        EngineCLI.async(config, ["config", "set", key, value]) { [weak self] out in self?.apply(out, changed: true) }
+        EngineCLI.async(config, ["config", "set", key, value]) { [weak self] out in self?.apply(out, changed: true, key: key) }
+    }
+
+    // MARK: поля ввода: сохраняются по Enter, кнопкой «Сохранить» и при закрытии окна
+
+    static let selfNameKey = "speakers.self_name"
+    static let recordingsKey = "paths.recordings"
+
+    /// Текст в поле отличается от того, что в настройках.
+    var selfNamePending: Bool { snapshot.map { selfName != $0.string(Self.selfNameKey) } ?? false }
+    var recordingsPending: Bool { snapshot.map { recordings != $0.string(Self.recordingsKey) } ?? false }
+
+    func saveSelfName() { if selfNamePending { set(Self.selfNameKey, selfName) } }
+    func saveRecordings() { if recordingsPending { set(Self.recordingsKey, recordings) } }
+
+    /// Окно закрывают, а в поле осталось несохранённое: сохраняем. Модель живёт, пока движок не ответит, —
+    /// иначе не перезапустился бы движок; отказ показываем отдельным окном (настроек уже нет на экране).
+    func commitPending() {
+        let pending = [(Self.selfNameKey, selfName, selfNamePending, "Имя в стенограмме"),
+                       (Self.recordingsKey, recordings, recordingsPending, "Папка записей")].filter { $0.2 }
+        for (key, value, _, what) in pending {
+            EngineCLI.async(config, ["config", "set", key, value]) { out in
+                self.apply(out, changed: true, key: key)
+                guard out.code != 0 else { return }
+                let alert = NSAlert()
+                alert.messageText = "\(what) не сохранено"
+                alert.informativeText = out.failure
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
+    }
+
+    func askNotifications() {
+        askNotificationsHandler? { [weak self] p in self?.notify = p }
     }
 
     /// Выключатель «записывать встречи в этом приложении». Если движок откажет, apply вернёт прежнее положение.
@@ -133,6 +171,7 @@ final class SettingsModel: ObservableObject {
                let id = ProcessInfo.processInfo.environment["MEETSCRIBE_SUMMARY_OPEN"],
                let b = list.summary?.backends.first(where: { $0.id == id }) {
                 self.openConnection(b)
+                self.tab = .summary
             }
             self.summaryOpenedForShot = true
             if self.summaryRefill, let b = list.summary?.backends.first(where: { $0.id == self.summaryOpen }) {
@@ -482,16 +521,23 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    private func apply(_ out: CLIOutput, changed: Bool) {
+    private func apply(_ out: CLIOutput, changed: Bool, key: String? = nil) {
+        // Несохранённый текст в полях ввода не затираем, когда сохраняется что-то другое (переключатель рядом).
+        let keepName = selfNamePending && key != Self.selfNameKey ? selfName : nil
+        let keepDir = recordingsPending && key != Self.recordingsKey ? recordings : nil
         guard let snap = out.decode(ConfigSnapshot.self) else {
             error = out.failure
             if let old = snapshot { fill(old) }           // вернуть переключатели к тому, что реально в файле
+            if let keepName { selfName = keepName }
+            if let keepDir { recordings = keepDir }
             return
         }
         error = nil
         snapshot = snap
         fill(snap)
-        if changed { note = "Сохранено в config.toml. " + onChanged() }
+        if let keepName { selfName = keepName }
+        if let keepDir { recordings = keepDir }
+        if changed { note = SettingsText.saved(to: snap.savedTo) + " " + onChanged() }
     }
 
     private func fill(_ snap: ConfigSnapshot) {
@@ -513,7 +559,7 @@ final class SettingsModel: ObservableObject {
         case .denied, .restricted: micText = "запрещён"
         default: micText = "ещё не спрашивали"
         }
-        notifications { [weak self] text in self?.notifyText = text }
+        notifications { [weak self] p in self?.notify = p }
         switch SMAppService.mainApp.status {
         case .enabled:
             launchAtLogin = true
@@ -556,94 +602,16 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        Form {
-            if let error = model.error {
-                Section { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-            }
-            if let note = model.note {
-                Section { Label(note, systemImage: "checkmark.circle").foregroundStyle(.secondary) }
-            }
-            Section("Запись") {
-                Toggle("Записывать встречи автоматически", isOn: toggle(\.autoRecord, "watch.auto_record"))
-                if model.apps.isEmpty {
-                    Text("Приложение для встреч не задано: впишите его в config.local.toml (образец — config.local.example.toml). Пока его нет, автозапись не начинается.")
-                        .font(.caption).foregroundStyle(.red)
-                } else {
-                    Text("Записывать встречи в:")
-                    ForEach(model.apps) { app in
-                        Toggle(app.configured ? app.name : "\(app.name) — не заданы имя в списке окон или bundle ID",
-                               isOn: Binding(get: { model.apps.first { $0.key == app.key }?.enabled ?? false },
-                                             set: { model.setApp(app.key, enabled: $0) }))
-                            .disabled(!app.configured)
-                            .padding(.leading, 16)
-                    }
-                    if !model.apps.contains(where: { $0.enabled && $0.configured }) {
-                        Text("Все приложения выключены — автозапись не начнётся.").font(.caption).foregroundStyle(.red)
-                    }
-                }
-                Toggle("Запускать Meetscribe при входе в систему",
-                       isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
-                if let n = model.loginNote { Text(n).font(.caption).foregroundStyle(.secondary) }
-                HStack {
-                    TextField("Папка записей", text: $model.recordings)
-                        .onSubmit { model.set("paths.recordings", model.recordings) }
-                    Button("Выбрать…") { model.chooseFolder() }
-                }
-                if let dir = model.snapshot?.string("recordings_dir") {
-                    Text(dir).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                }
-            }
-            Section("Стенограмма") {
-                Toggle("Делать стенограмму сразу после встречи", isOn: toggle(\.autoProcess, "watch.auto_process"))
-                TextField("Моё имя в стенограмме", text: $model.selfName)
-                    .onSubmit { model.set("speakers.self_name", model.selfName) }
-                Toggle("Удалять сырые дорожки после обработки",
-                       isOn: Binding(get: { model.deleteRaw }, set: { on in
-                           if on { model.confirmDeleteRaw = true } else { model.deleteRaw = false; model.set("output.delete_raw", "false") }
-                       }))
-                Text("Сырые дорожки — mic.wav и system.wav, около 575 МБ на час встречи. Без них остаётся общий mp3; заново разобрать, кто говорил, будет нельзя.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text(RawRetention.caption(days: model.rawKeepDays))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            SummarySection(model: model, downloads: model.downloads)
-            ModelsSection(model: model, downloads: model.downloads)
-            GlossarySection(model: model)
-            PeopleSection(model: model)
-            Section("Разрешения macOS") {
-                LabeledContent("Запись экрана (заголовки окон и звук встречи)") {
-                    HStack {
-                        Text(model.screenOK ? "разрешена" : "нет").foregroundStyle(model.screenOK ? Color.secondary : Color.red)
-                        Button("Открыть…") { SystemPermissions.openSettings("Privacy_ScreenCapture") }
-                    }
-                }
-                LabeledContent("Микрофон") {
-                    HStack {
-                        Text(model.micText).foregroundStyle(.secondary)
-                        Button("Открыть…") { SystemPermissions.openSettings("Privacy_Microphone") }
-                    }
-                }
-                LabeledContent("Уведомления") { Text(model.notifyText).foregroundStyle(.secondary) }
-                Button("Проверить ещё раз") { model.refreshSystem() }
-            }
-            Section("Окна встреч (только просмотр, меняются в config.local.toml)") {
-                ForEach(model.apps) { app in
-                    LabeledContent(app.name) {
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(app.bundleID.isEmpty ? "bundle ID не задан" : app.bundleID).textSelection(.enabled)
-                            Text(app.rule).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                        }
-                    }
-                }
-            }
-            Section("Где что лежит") {
-                LabeledContent("Настройки") { Text(model.configPath).font(.caption).textSelection(.enabled) }
-                LabeledContent("Python движка") { Text(model.pythonPath).font(.caption).textSelection(.enabled) }
-                LabeledContent("Журнал") { Text(model.logPath).font(.caption).textSelection(.enabled) }
+        TabView(selection: $model.tab) {
+            ForEach(SettingsTab.allCases) { tab in
+                page(tab)
+                    .formStyle(.grouped)
+                    .tabItem { Label(tab.title, systemImage: tab.icon) }
+                    .tag(tab)
             }
         }
-        .formStyle(.grouped)
-        .frame(minWidth: 600, minHeight: 560)
+        .padding(.top, 8)
+        .frame(minWidth: 600, minHeight: 520)
         .onAppear { model.load() }
         .confirmationDialog("Удалять сырые дорожки после каждой обработки?", isPresented: $model.confirmDeleteRaw) {
             Button("Удалять", role: .destructive) { model.deleteRaw = true; model.set("output.delete_raw", "true") }
@@ -652,9 +620,140 @@ struct SettingsView: View {
             Text("mic.wav и system.wav будут удаляться безвозвратно сразу после успешной обработки. Останутся mp3 и стенограмма.")
         }
     }
+
+    @ViewBuilder private func page(_ tab: SettingsTab) -> some View {
+        switch tab {
+        case .record: Form { recordPage }
+        case .recognition:
+            Form {
+                ModelsSection(model: model, downloads: model.downloads)
+                GlossarySection(model: model)
+            }
+        case .summary: Form { SummarySection(model: model, downloads: model.downloads) }
+        case .people: Form { PeopleSection(model: model) }
+        case .system: Form { systemPage }
+        }
+    }
+
+    // MARK: «Запись»: что и куда записывать, стенограмма
+
+    @ViewBuilder private var recordPage: some View {
+        if let error = model.error {
+            Section { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+        }
+        if let note = model.note {
+            Section { Label(note, systemImage: "checkmark.circle").foregroundStyle(.secondary) }
+        }
+        if let problem = SettingsText.systemProblems(screenRecording: model.screenOK, notifications: model.notify) {
+            Section {
+                HStack {
+                    Text(problem).font(.callout).foregroundStyle(.red)
+                    Spacer()
+                    Button("Показать") { model.tab = .system }
+                }
+            }
+        }
+        Section("Запись") {
+            Toggle("Записывать встречи автоматически", isOn: toggle(\.autoRecord, "watch.auto_record"))
+            if model.apps.isEmpty {
+                Text("Приложение для встреч не задано: впишите его в config.local.toml (образец — config.local.example.toml). Пока его нет, автозапись не начинается.")
+                    .font(.caption).foregroundStyle(.red)
+            } else {
+                Text("Записывать встречи в:")
+                ForEach(model.apps) { app in
+                    Toggle(app.configured ? app.name : "\(app.name) — не заданы имя в списке окон или bundle ID",
+                           isOn: Binding(get: { model.apps.first { $0.key == app.key }?.enabled ?? false },
+                                         set: { model.setApp(app.key, enabled: $0) }))
+                        .disabled(!app.configured)
+                        .padding(.leading, 16)
+                }
+                if !model.apps.contains(where: { $0.enabled && $0.configured }) {
+                    Text("Все приложения выключены — автозапись не начнётся.").font(.caption).foregroundStyle(.red)
+                }
+            }
+            Toggle("Запускать Meetscribe при входе в систему",
+                   isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
+            if let n = model.loginNote { Text(n).font(.caption).foregroundStyle(.secondary) }
+            HStack {
+                TextField("Папка записей", text: $model.recordings)
+                    .onSubmit { model.saveRecordings() }
+                if model.recordingsPending { Button("Сохранить") { model.saveRecordings() } }
+                Button("Выбрать…") { model.chooseFolder() }
+            }
+            if let dir = model.snapshot?.string("recordings_dir") {
+                Text(dir).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+        }
+        Section("Стенограмма") {
+            Toggle("Делать стенограмму сразу после встречи", isOn: toggle(\.autoProcess, "watch.auto_process"))
+            HStack {
+                TextField("Моё имя в стенограмме", text: $model.selfName)
+                    .onSubmit { model.saveSelfName() }
+                if model.selfNamePending { Button("Сохранить") { model.saveSelfName() } }
+            }
+            Toggle("Удалять сырые дорожки после обработки",
+                   isOn: Binding(get: { model.deleteRaw }, set: { on in
+                       if on { model.confirmDeleteRaw = true } else { model.deleteRaw = false; model.set("output.delete_raw", "false") }
+                   }))
+            Text("Сырые дорожки — mic.wav и system.wav, около 575 МБ на час встречи. Без них остаётся общий mp3; заново разобрать, кто говорил, будет нельзя.")
+                .font(.caption).foregroundStyle(.secondary)
+            Text(RawRetention.caption(days: model.rawKeepDays))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: «Система»: разрешения macOS, правила окон, пути
+
+    @ViewBuilder private var systemPage: some View {
+        Section("Разрешения macOS") {
+            LabeledContent("Запись экрана (заголовки окон и звук встречи)") {
+                HStack {
+                    Text(model.screenOK ? "разрешена" : "нет").foregroundStyle(model.screenOK ? Color.secondary : Color.red)
+                    Button("Открыть…") { SystemPermissions.openSettings("Privacy_ScreenCapture") }
+                }
+            }
+            LabeledContent("Микрофон") {
+                HStack {
+                    Text(model.micText).foregroundStyle(.secondary)
+                    Button("Открыть…") { SystemPermissions.openSettings("Privacy_Microphone") }
+                }
+            }
+            LabeledContent("Уведомления") {
+                HStack {
+                    Text(model.notify.text).foregroundStyle(model.notify.warning == nil ? Color.secondary : Color.red)
+                    if model.notify.canAsk {
+                        Button("Разрешить…") { model.askNotifications() }
+                    } else if model.notify != .unavailable {
+                        Button("Открыть…") { SystemPermissions.openNotificationSettings() }
+                    }
+                }
+            }
+            if let w = model.notify.warning {
+                Text(w).font(.caption).foregroundStyle(.red)
+            }
+            Button("Проверить ещё раз") { model.refreshSystem() }
+        }
+        Section("Окна встреч (только просмотр, меняются в config.local.toml)") {
+            ForEach(model.apps) { app in
+                LabeledContent(app.name) {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(app.bundleID.isEmpty ? "bundle ID не задан" : app.bundleID).textSelection(.enabled)
+                        Text(app.rule).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        Section("Где что лежит") {
+            LabeledContent("Настройки") { Text(model.configPath).font(.caption).textSelection(.enabled) }
+            if let local = model.snapshot?.localConfig, !local.isEmpty {
+                LabeledContent("Личные настройки") { Text(local).font(.caption).textSelection(.enabled) }
+            }
+            LabeledContent("Python движка") { Text(model.pythonPath).font(.caption).textSelection(.enabled) }
+            LabeledContent("Журнал") { Text(model.logPath).font(.caption).textSelection(.enabled) }
+        }
+    }
 }
 
-/// Итоги встречи отдельным файлом: писать ли их после каждой встречи и кто пишет.
 struct SummarySection: View {
     @ObservedObject var model: SettingsModel
     @ObservedObject var downloads: ModelDownloads
@@ -1034,7 +1133,9 @@ final class WindowManager: NSObject, NSWindowDelegate {
     private let logPath: String
     var onDataChanged: () -> Void = {}
     var onSettingsChanged: () -> String = { "" }
-    var notifications: (@escaping @MainActor (String) -> Void) -> Void = { $0("") }
+    var notifications: (@escaping @MainActor (NotificationPermission) -> Void) -> Void = { $0(.unknown) }
+    var askNotifications: (@escaping @MainActor (NotificationPermission) -> Void) -> Void = { $0(.unknown) }
+    private var settingsModel: SettingsModel?
     /// Скачивание моделей живёт дольше окна настроек (см. ModelDownloads).
     let downloads: ModelDownloads
 
@@ -1064,12 +1165,24 @@ final class WindowManager: NSObject, NSWindowDelegate {
         let model = SettingsModel(config: config, logPath: logPath, downloads: downloads, notifications: notifications) { [weak self] in
             self?.onSettingsChanged() ?? ""
         }
+        model.askNotificationsHandler = askNotifications
+        settingsModel = model
         // MEETSCRIBE_SETTINGS_HEIGHT — только для проверки: высокое окно целиком попадает на один снимок.
-        let height = ProcessInfo.processInfo.environment["MEETSCRIBE_SETTINGS_HEIGHT"].flatMap(Double.init) ?? 760
+        let height = ProcessInfo.processInfo.environment["MEETSCRIBE_SETTINGS_HEIGHT"].flatMap(Double.init) ?? 680
         let w = makeWindow("Настройки Meetscribe", NSSize(width: 660, height: height), SettingsView(model: model))
         w.identifier = NSUserInterfaceItemIdentifier("settings")
         settingsWindow = w
         bring(w)
+        // MEETSCRIBE_SNAPSHOT — только для проверки: через 4 с окно рисуется в PNG самим приложением
+        // (снимку экрана нужна «Запись экрана» у того, кто снимает, а этому способу — нет).
+        if let shot = ProcessInfo.processInfo.environment["MEETSCRIBE_SNAPSHOT"] {
+            Task { @MainActor [weak w] in
+                try? await Task.sleep(for: .seconds(4))
+                guard let v = w?.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+                v.cacheDisplay(in: v.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shot))
+            }
+        }
     }
 
     private func makeWindow<V: View>(_ title: String, _ size: NSSize, _ view: V) -> NSWindow {
@@ -1091,7 +1204,11 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard let w = notification.object as? NSWindow else { return }
-        if w === settingsWindow { settingsWindow = nil }
+        if w === settingsWindow {
+            settingsModel?.commitPending()              // имя или папка, вписанные без Enter, не пропадают
+            settingsModel = nil
+            settingsWindow = nil
+        }
         whoWindows = whoWindows.filter { $0.value !== w }
         w.contentViewController = nil                  // освобождает модель и останавливает проигрывание
     }
