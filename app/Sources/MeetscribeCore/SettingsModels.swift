@@ -475,3 +475,90 @@ public enum RawRetention {
         return "Сырые дорожки удаляются сами через \(days) \(word) после готовой стенограммы (config.toml, raw_keep_days; 0 — хранить всегда). Остаются mp3 и стенограмма. Чтобы сохранить дорожки одной встречи, положите в её папку файл .keep."
     }
 }
+
+/// Вкладки окна настроек, по порядку.
+public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
+    case record, recognition, summary, people, system
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .record: return "Запись"
+        case .recognition: return "Распознавание"
+        case .summary: return "Итоги"
+        case .people: return "Люди"
+        case .system: return "Система"
+        }
+    }
+
+    /// Значок SF Symbols для вкладки.
+    public var icon: String {
+        switch self {
+        case .record: return "record.circle"
+        case .recognition: return "waveform"
+        case .summary: return "doc.text"
+        case .people: return "person.2"
+        case .system: return "gearshape"
+        }
+    }
+
+    /// Вкладка по имени (`recognition`) или заголовку («Распознавание») — для `MEETSCRIBE_SETTINGS_TAB` на снимках.
+    public static func named(_ name: String?) -> SettingsTab? {
+        guard let name = name?.trimmingCharacters(in: .whitespaces), !name.isEmpty else { return nil }
+        return allCases.first { $0.rawValue == name || $0.title.lowercased() == name.lowercased() }
+    }
+}
+
+/// Разрешение на уведомления macOS — как его показывать в настройках.
+public enum NotificationPermission: String, Sendable {
+    case authorized, denied, notDetermined, unavailable, unknown
+
+    public var text: String {
+        switch self {
+        case .authorized: return "разрешены"
+        case .denied: return "запрещены"
+        case .notDetermined: return "ещё не спрашивали"
+        case .unavailable: return "недоступны вне .app"
+        case .unknown: return "неизвестно"
+        }
+    }
+
+    /// Можно попросить разрешение прямо из приложения (macOS спросит один раз); иначе — только в Системных настройках.
+    public var canAsk: Bool { self == .notDetermined }
+
+    /// Чем грозит, если уведомлений нет. nil — всё в порядке или проверить нельзя.
+    public var warning: String? {
+        let lost = "«Стенограмма готова», «Итоги встречи готовы», «Микрофон вас не слышит» и сообщения об ошибках не появятся"
+        switch self {
+        case .denied:
+            return "Уведомления выключены: \(lost). Включить: «Открыть…» → Meetscribe → «Разрешить уведомления»."
+        case .notDetermined:
+            return "Meetscribe ещё не спрашивал разрешения на уведомления: \(lost), пока вы не нажмёте «Разрешить…»."
+        default:
+            return nil
+        }
+    }
+}
+
+/// Тексты окна настроек, которые стоит проверять тестами.
+public enum SettingsText {
+    /// После `config set`: в какой файл ушло значение (личное — в config.local.toml, остальное — в config.toml).
+    public static func saved(to path: String?) -> String {
+        guard let path, !path.isEmpty else { return "Сохранено." }
+        return "Сохранено в \(URL(fileURLWithPath: path).lastPathComponent)."
+    }
+
+    /// Подсказка на вкладке «Запись», если на вкладке «Система» что-то не так.
+    public static func systemProblems(screenRecording: Bool, notifications: NotificationPermission) -> String? {
+        var what: [String] = []
+        if !screenRecording { what.append("нет разрешения «Запись экрана»") }
+        if notifications.warning != nil { what.append("уведомления выключены") }
+        guard !what.isEmpty else { return nil }
+        return "⚠ " + what.joined(separator: ", ").prefixUppercased + " — подробнее на вкладке «Система»."
+    }
+}
+
+extension String {
+    var prefixUppercased: String { prefix(1).uppercased() + dropFirst() }
+}

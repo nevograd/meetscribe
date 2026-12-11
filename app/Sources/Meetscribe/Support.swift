@@ -146,4 +146,12 @@ enum SystemPermissions {
             NSWorkspace.shared.open(url)
         }
     }
+
+    /// Системные настройки → Уведомления, сразу на Meetscribe (если macOS поймёт `id`; иначе — общий список).
+    static func openNotificationSettings() {
+        let id = Bundle.main.bundleIdentifier.map { "?id=\($0)" } ?? ""
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension\(id)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
 }

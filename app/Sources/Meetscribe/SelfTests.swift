@@ -70,11 +70,33 @@ import MeetscribeCore
         if !ok { failed += 1 }
     }
     let downloads = ModelDownloads(config: engine) { print("[журнал] \($0)") }
-    let m = SettingsModel(config: engine, logPath: "", downloads: downloads, notifications: { $0("") }, onChanged: { "движок перезапущен" })
+    let m = SettingsModel(config: engine, logPath: "", downloads: downloads, notifications: { $0(.unavailable) }, onChanged: { "движок перезапущен" })
     m.load()
     guard wait("загрузка настроек", { m.snapshot != nil && m.models.count == 3 && !m.voicesPath.isEmpty }) else { return 1 }
     let terms0 = m.glossary, people0 = m.people.map(\.name), backend0 = m.snapshot?.string("asr.backend") ?? ""
     print("загружено: моделей \(m.models.count), терминов \(terms0.count), людей \(people0.count), модель \(backend0)")
+
+    print("поля ввода без Enter:")
+    func savedName() -> String { EngineCLI.run(engine, ["config", "get"]).decode(ConfigSnapshot.self)?.string("speakers.self_name") ?? "?" }
+    let name0 = m.selfName
+    m.selfName = name0 + " Проверка"
+    check(m.selfNamePending && !m.recordingsPending, "имя вписано без Enter — помечено несохранённым")
+    let autoProcess0 = m.autoProcess
+    m.set("watch.auto_process", autoProcess0 ? "false" : "true")          // рядом переключили выключатель
+    _ = wait("выключатель рядом", { m.snapshot?.bool("watch.auto_process") == !autoProcess0 })
+    check(m.selfName == name0 + " Проверка" && m.selfNamePending && savedName() == name0,
+          "переключение рядом не затёрло вписанное имя, в файле — прежнее")
+    check(m.note?.hasPrefix("Сохранено в config.toml.") == true, "выключатель — в config.toml: «\(m.note ?? "")»")
+    m.set("watch.auto_process", autoProcess0 ? "true" : "false")
+    _ = wait("возврат выключателя", { m.snapshot?.bool("watch.auto_process") == autoProcess0 })
+    m.commitPending()                                                    // так делает закрытие окна
+    _ = wait("сохранение при закрытии", { savedName() == name0 + " Проверка" && !m.selfNamePending })
+    check(savedName() == name0 + " Проверка" && m.note?.hasPrefix("Сохранено в config.local.toml.") == true,
+          "при закрытии окна имя сохранено в личный файл")
+    m.selfName = name0
+    m.saveSelfName()
+    _ = wait("возврат имени", { savedName() == name0 && !m.selfNamePending })
+    check(savedName() == name0, "имя возвращено")
 
     print("приложения для встреч:")
     func appEnabled(_ key: String) -> Bool? {

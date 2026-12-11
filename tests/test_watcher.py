@@ -200,21 +200,42 @@ def test_stalled_track_restarts_recording(cfg):
     assert e.w.recording and e.hung() == [] and len(e.rec.started) == 1
 
     e.growing["system"] = False                      # звук Созвона перестал писаться, микрофон пишется
-    for _ in range(7):                               # 14 с — ещё рано (порог 15 с)
+    for _ in range(2):                               # 4 с — ещё рано (порог 5 с)
         e.tick()
     assert e.hung() == [] and e.w.current_session == first
-    e.tick()                                         # 16 с без роста
-    assert e.hung() == [{"session": first, "tracks": ["system"], "idle_s": 16, "restarted": True}]
+    e.tick()                                         # 6 с без роста
+    assert e.hung() == [{"session": first, "tracks": ["system"], "idle_s": 6, "restarted": True}]
     assert e.rec.stop_timeouts == [Watcher.HANG_STOP_TIMEOUT_S]          # зависшему рекордеру долго не ждём
     assert e.w.recording and len(e.rec.started) == 2 and e.w.current_session != first
     st = read_status(cfg.recordings_dir / first)
-    assert st["state"] == "recorded" and "захват звука завис (system не растёт 16 с)" in st["message"]   # часть встречи обработается
-    assert ("meetscribe: запись перезапущена", "Захват звука завис (system не растёт 16 с)") in e.notes
+    assert st["state"] == "recorded" and "захват звука завис (system не растёт 6 с)" in st["message"]   # часть встречи обработается
+    assert ("meetscribe: запись перезапущена", "Захват звука завис (system не растёт 6 с)") in e.notes
 
     e.growing["system"] = True                       # новая запись пишется — больше не трогаем
     for _ in range(20):
         e.tick()
     assert len(e.hung()) == 1 and len(e.rec.started) == 2
+
+
+def test_hang_limit_is_longer_while_recording_starts(cfg):
+    """Рекордер ждёт первый кадр звука до 5 с: в начале записи короткий порог давал бы ложные перезапуски."""
+    e = HangEnv(cfg)
+    e.wins = [win()]
+    for _ in range(3):                               # окно продержалось три опроса — запись началась
+        e.tick()
+    assert e.w.recording
+    e.growing["system"] = False                      # первый кадр звука приложения запаздывает
+    for _ in range(6):                               # 12 с — короткий порог (5 с) не действует
+        e.tick()
+    assert e.hung() == []
+    e.growing["system"] = True                       # звук пошёл — запись та же
+    for _ in range(10):
+        e.tick()
+    assert e.hung() == [] and len(e.rec.started) == 1
+    e.growing["system"] = False                      # а дальше хватает 5 с
+    for _ in range(3):
+        e.tick()
+    assert [h["idle_s"] for h in e.hung()] == [6]
 
 
 def test_hang_watch_limits_restarts_and_can_be_switched_off(cfg):

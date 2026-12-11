@@ -65,17 +65,30 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    func authorizationText(_ done: @escaping @MainActor (String) -> Void) {
-        guard let center else { done("недоступны вне .app"); return }
+    func permission(_ done: @escaping @MainActor (NotificationPermission) -> Void) {
+        guard let center else { done(.unavailable); return }
         center.getNotificationSettings { settings in
-            let text: String
+            let p: NotificationPermission
             switch settings.authorizationStatus {
-            case .authorized, .provisional: text = "разрешены"
-            case .denied: text = "запрещены"
-            case .notDetermined: text = "ещё не спрашивали"
-            default: text = "неизвестно"
+            case .authorized, .provisional: p = .authorized
+            case .denied: p = .denied
+            case .notDetermined: p = .notDetermined
+            default: p = .unknown
             }
-            onMain { done(text) }
+            onMain { done(p) }
+        }
+    }
+
+    /// Кнопка «Разрешить…» в настройках: macOS спрашивает один раз, дальше — только в Системных настройках.
+    func requestPermission(_ done: @escaping @MainActor (NotificationPermission) -> Void) {
+        guard let center else { done(.unavailable); return }
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, error in
+            let text = "разрешение на уведомления (из настроек): \(granted ? "есть" : "нет")"
+                + (error.map { " (\($0.localizedDescription))" } ?? "")
+            onMain { [weak self] in
+                self?.log(text)
+                self?.permission(done)
+            }
         }
     }
 

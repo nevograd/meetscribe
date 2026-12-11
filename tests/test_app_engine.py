@@ -627,7 +627,11 @@ def test_cli_control_list_config(cfg, capsys):
     assert main(c + ["list", "--json", "--limit", "5"]) == 0
     assert json.loads(capsys.readouterr().out)[0]["session"] == "2026-12-04_1100"
     assert main(c + ["config", "set", "speakers.self_name", "Женя"]) == 0
-    assert json.loads(capsys.readouterr().out)["values"]["speakers.self_name"] == "Женя"
+    out = json.loads(capsys.readouterr().out)
+    assert out["values"]["speakers.self_name"] == "Женя"
+    assert out["saved_to"] == str(cfg.root / "config.local.toml")          # имя — личное, в личный файл
+    assert main(c + ["config", "set", "watch.auto_process", "false"]) == 0
+    assert json.loads(capsys.readouterr().out)["saved_to"] == str(cfg.root / "config.toml")
     assert main(c + ["config", "set", "apps.calls.bundle_id", "x"]) == 1
     assert main(c + ["config", "get"]) == 0
 

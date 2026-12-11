@@ -90,7 +90,7 @@ def test_cleanup_command_only_shows_until_asked_to_delete(tmp_path, capsys):
 def test_keep_days_setting_is_a_checked_integer(tmp_path, capsys):
     p = tmp_path / "config.toml"
     p.write_text('[output]\ndelete_raw = false   # сразу после обработки\n', encoding="utf-8")
-    assert load_config(p).output.raw_keep_days == 0 and load_config(p).watch.hang_after_s == 15.0    # умолчания
+    assert load_config(p).output.raw_keep_days == 0 and load_config(p).watch.hang_after_s == 5.0    # умолчания
     set_value(p, "output.raw_keep_days", 7)
     assert "raw_keep_days = 7\n" in p.read_text(encoding="utf-8") and load_config(p).output.raw_keep_days == 7
     assert parse_value("output.raw_keep_days", " 30 ") == 30

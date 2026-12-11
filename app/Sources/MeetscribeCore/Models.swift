@@ -155,6 +155,16 @@ public struct ConfigSnapshot: Codable, Equatable, Sendable {
     public var values: [String: JSONValue]
     public var editable: [String]
     public var limits: [String: Int]?
+    /// Личный файл настроек (config.local.toml), даже если его ещё нет.
+    public var localConfig: String?
+    /// Только в ответе `config set`: файл, куда записано значение.
+    public var savedTo: String?
+
+    enum CodingKeys: String, CodingKey {
+        case config, values, editable, limits
+        case localConfig = "local_config"
+        case savedTo = "saved_to"
+    }
 
     public func string(_ key: String) -> String { values[key]?.string ?? "" }
     /// Список строк (например, термины `asr.glossary`).
