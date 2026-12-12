@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import minutes, notify, retention
+from . import minutes, notify, retention, titles
 from .config import Config
 from .control import Control
 from .jobs import JobRunner, summary_cmd
@@ -145,6 +145,24 @@ def recover(rec_dir: Path, log: Callable[[str], None], is_recorder: Callable[[in
     return fixed
 
 
+def retitle(rec_dir: Path, sd: Path, low_speech_s: float, log: Callable[[str], None]) -> Path:
+    """Встреча без темы в имени папки: тема из календаря, иначе из итогов — и папка переименовывается
+    (решение владельца 12.12.2026, titles.py). Возвращает папку встречи (новую или прежнюю)."""
+    if titles.title_of(sd.name) or titles.session_time(sd.name) is None:
+        return sd
+    title, source = titles.find_title(rec_dir, sd)
+    if not title:
+        return sd
+    try:
+        new = titles.rename(rec_dir, sd.name, title, low_speech_s)
+    except titles.RenameError as e:
+        log(f"{sd.name}: папку не переименовал — {e}")
+        return sd
+    if new != sd.name:
+        log(f"{sd.name}: папка переименована ({'тема из календаря' if source == 'calendar' else 'тема из итогов'}): {new}")
+    return rec_dir / new
+
+
 def summary_finished(sd: Path, rc: int) -> tuple[str, dict] | None:
     """Процесс `meetscribe summary` завершился: событие для оболочки или None, если писать было нечего."""
     st = read_json(sd / SUMMARY_STATE, {}) or {}
@@ -262,6 +280,7 @@ def run(cfg: Config, status_json: bool = False) -> int:
                 sd, rc = fin
                 st = read_status(sd)
                 if rc == 0 and st.get("state") == "done":
+                    sd = retitle(rec_dir, sd, cfg.speakers.min_person_speech_s, rep.log)
                     rep.event("processing_done", {
                         "session": sd.name, "message": st.get("message", ""),
                         "unknown_speakers": st.get("unknown_speakers", 0),
@@ -277,7 +296,8 @@ def run(cfg: Config, status_json: bool = False) -> int:
             summaries.busy()
             fin = summaries.take_finished()
             if fin is not None:
-                outcome = summary_finished(*fin)
+                sd, rc = fin
+                outcome = summary_finished(retitle(rec_dir, sd, cfg.speakers.min_person_speech_s, rep.log), rc)
                 if outcome is not None:
                     rep.event(*outcome)
 

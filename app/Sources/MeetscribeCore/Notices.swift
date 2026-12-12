@@ -63,7 +63,7 @@ public struct Notice: Equatable, Sendable {
                           txt: d["md"]?.string)
         case "summary_failed":
             return Notice(kind: .error, title: "Итоги встречи не получились",
-                          body: [session.map(SessionInfo.prettyName), message].compactMap { $0 }.joined(separator: ": "),
+                          body: [session.map { SessionInfo.prettyName($0) }, message].compactMap { $0 }.joined(separator: ": "),
                           session: session)
         case "recording_stopped":
             guard d["result"]?.string == "deleted" else { return nil }

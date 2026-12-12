@@ -57,13 +57,33 @@ def read_status(session_dir: Path) -> dict:
     return read_json(Path(session_dir) / "status.json", {}) or {}
 
 
+def _order(d: Path) -> tuple:
+    """Порядок встреч — по времени начала из имени папки: имена старого («2026-12-08_1102») и нового
+    («2026-12-08 11.02 — Тема») вида по алфавиту легли бы вперемешку."""
+    from .titles import session_time                  # titles сам зависит от status
+    t = session_time(d.name)
+    return (t.strftime("%Y-%m-%d %H.%M") if t else d.name[:16], d.name)
+
+
+def busy_reason(d: Path) -> str | None:
+    """Почему встречу сейчас нельзя трогать (убрать в Корзину, переименовать); None — можно."""
+    state = read_status(d).get("state")
+    if state == "recording":
+        return "идёт запись этой встречи"
+    if state == "running":
+        return "встреча сейчас обрабатывается"
+    if summary_info(d)["state"] == "running":
+        return "пишутся итоги этой встречи"
+    return None
+
+
 def sessions(recordings_dir: Path, limit: int | None = None) -> list[dict]:
     """Сессии от новых к старым — для списка «Последние встречи» и для `meetscribe list --json`."""
     recordings_dir = Path(recordings_dir)
     if not recordings_dir.is_dir():
         return []
     dirs = sorted((d for d in recordings_dir.iterdir() if d.is_dir() and not d.name.startswith((".", "_"))),
-                  key=lambda d: d.name, reverse=True)
+                  key=_order, reverse=True)
     out = []
     for d in dirs[:limit] if limit else dirs:
         st = read_status(d)

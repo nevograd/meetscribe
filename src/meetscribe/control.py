@@ -16,7 +16,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .util import write_text_atomic
+from .util import nfc, write_text_atomic
 
 COMMANDS = ("record-now", "stop", "discard")
 _PRIORITY = ("discard", "stop", "record-now")   # если накопилось несколько — выполняем самую «сильную»
@@ -42,7 +42,7 @@ class Control:
         self.target = None
         if found:
             try:
-                self.target = (self.dir / found[0]).read_text(encoding="utf-8").strip() or None
+                self.target = nfc((self.dir / found[0]).read_text(encoding="utf-8").strip()) or None   # имя с «й» из приложения
             except OSError:
                 pass
         for c in found:
