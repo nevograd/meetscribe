@@ -115,7 +115,7 @@ def test_meeting_in_second_app_records_only_its_sound(tmp_path):
     e.tick(2)
     assert e.w.recording and e.rec.bundles == ["ru.example.standup"] and e.w.current_app == "Планёрка"
     assert read_status(e.w.session_dir)["app"] == "Планёрка"
-    assert e.events[-1] == ("recording_started", {"session": "2026-12-05_1000", "manual": False, "app": "Планёрка"})
+    assert e.events[-1] == ("recording_started", {"session": "2026-12-05 10.00", "manual": False, "app": "Планёрка"})
 
 
 def test_meeting_in_first_app_records_its_sound(tmp_path):

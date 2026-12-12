@@ -52,7 +52,23 @@ public struct SessionInfo: Codable, Equatable, Sendable, Identifiable {
     }
 
     /// «2026-12-04_1426» -> «04.12.2026 14:26»; имена другого вида показываем как есть.
-    public static func prettyName(_ session: String) -> String {
+    /// Имя встречи для меню: «2026-12-08 11.02 — Тема» -> «08.12.2026 11:02 — Тема» (длинная тема обрезается);
+    /// старое «2026-12-08_1102_2» -> «08.12.2026 11:02 (2)».
+    public static func prettyName(_ session: String, maxTitle: Int = 48) -> String {
+        let chars = Array(session)
+        if chars.count >= 16, chars[4] == "-", chars[7] == "-", chars[10] == " ", chars[13] == ".",
+           [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15].allSatisfy({ chars[$0].isNumber }),
+           chars.count == 16 || chars[16] == " " {
+            let s = String(chars[0..<16])
+            let date = "\(s.dropFirst(8).prefix(2)).\(s.dropFirst(5).prefix(2)).\(s.prefix(4)) \(s.dropFirst(11).prefix(2)):\(s.suffix(2))"
+            var rest = String(chars.dropFirst(16))
+            if rest.count > maxTitle + 3 {
+                rest = String(rest.prefix(maxTitle + 3))
+                while rest.last == " " { rest.removeLast() }
+                rest += "…"
+            }
+            return date + rest
+        }
         let p = session.split(separator: "_", maxSplits: 1).map(String.init)
         guard p.count == 2 else { return session }
         let d = p[0].split(separator: "-").map(String.init)

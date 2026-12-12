@@ -28,6 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from . import titles
 from .config import AppCfg, Config
 from .levels import MIC_SILENCE_DB, SYSTEM_SILENCE_DB
 from .status import write_status
@@ -278,12 +279,11 @@ class Watcher:
 
     # -- переходы -------------------------------------------------------------------
     def _unique_name(self) -> str:
-        base = self.wall().strftime("%Y-%m-%d_%H%M")
-        name, n = base, 2
-        while (self.cfg.recordings_dir / name).exists():
-            name = f"{base}_{n}"
-            n += 1
-        return name
+        """«2026-12-08 11.02 — Тема»: тема — из события календаря, которое идёт сейчас (снимок пишет приложение).
+        Нет события или доступа — папка пока без темы; её даст итог встречи (titles.py)."""
+        when = self.wall()
+        root = self.cfg.recordings_dir
+        return titles.new_session_name(root, when, titles.calendar_title(root, when))
 
     def _start(self, now: float, manual: bool = False, app: AppCfg | None = None) -> None:
         app = app or self._pick_app()

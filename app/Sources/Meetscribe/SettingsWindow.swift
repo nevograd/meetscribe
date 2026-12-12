@@ -13,6 +13,9 @@ final class SettingsModel: ObservableObject {
     private let notifications: (@escaping @MainActor (NotificationPermission) -> Void) -> Void
     /// «Разрешить…» у уведомлений: задаёт окно, которое создало модель (в самопроверке его нет).
     var askNotificationsHandler: ((@escaping @MainActor (NotificationPermission) -> Void) -> Void)?
+    /// Доступ к календарю (тема встречи в имени папки): узнать и попросить — через CalendarFeed приложения.
+    var calendarHandler: (() -> CalendarPermission)? { didSet { calendar = calendarHandler?() ?? .unknown } }
+    var askCalendarHandler: ((@escaping @MainActor (CalendarPermission) -> Void) -> Void)?
     /// Настройка изменена: движок должен перечитать конфиг. Возвращает текст о том, когда это случится.
     private let onChanged: () -> String
 
@@ -31,6 +34,7 @@ final class SettingsModel: ObservableObject {
     @Published var screenOK = false
     @Published var micText = ""
     @Published var notify: NotificationPermission = .unknown
+    @Published var calendar: CalendarPermission = .unknown
     /// Открытая вкладка. MEETSCRIBE_SETTINGS_TAB — только для проверки: какую вкладку показать на снимке.
     @Published var tab: SettingsTab = SettingsTab.named(ProcessInfo.processInfo.environment["MEETSCRIBE_SETTINGS_TAB"]) ?? .record
     /// Показан ли вопрос «точно удалять сырые дорожки?». Держим в модели, а не в @State: с одними
@@ -146,6 +150,10 @@ final class SettingsModel: ObservableObject {
 
     func askNotifications() {
         askNotificationsHandler? { [weak self] p in self?.notify = p }
+    }
+
+    func askCalendar() {
+        askCalendarHandler? { [weak self] p in self?.calendar = p }
     }
 
     /// Выключатель «записывать встречи в этом приложении». Если движок откажет, apply вернёт прежнее положение.
@@ -560,6 +568,7 @@ final class SettingsModel: ObservableObject {
         default: micText = "ещё не спрашивали"
         }
         notifications { [weak self] p in self?.notify = p }
+        if let calendarHandler { calendar = calendarHandler() }
         switch SMAppService.mainApp.status {
         case .enabled:
             launchAtLogin = true
@@ -731,6 +740,17 @@ struct SettingsView: View {
             if let w = model.notify.warning {
                 Text(w).font(.caption).foregroundStyle(.red)
             }
+            LabeledContent("Календарь (тема встречи в имени папки)") {
+                HStack {
+                    Text(model.calendar.text).foregroundStyle(.secondary)
+                    if model.calendar.canAsk {
+                        Button("Разрешить…") { model.askCalendar() }
+                    } else if model.calendar != .unknown {
+                        Button("Открыть…") { SystemPermissions.openSettings("Privacy_Calendars") }
+                    }
+                }
+            }
+            Text(model.calendar.note).font(.caption).foregroundStyle(.secondary)
             Button("Проверить ещё раз") { model.refreshSystem() }
         }
         Section("Окна встреч (только просмотр, меняются в config.local.toml)") {
@@ -1135,6 +1155,8 @@ final class WindowManager: NSObject, NSWindowDelegate {
     var onSettingsChanged: () -> String = { "" }
     var notifications: (@escaping @MainActor (NotificationPermission) -> Void) -> Void = { $0(.unknown) }
     var askNotifications: (@escaping @MainActor (NotificationPermission) -> Void) -> Void = { $0(.unknown) }
+    var calendar: () -> CalendarPermission = { .unknown }
+    var askCalendar: (@escaping @MainActor (CalendarPermission) -> Void) -> Void = { $0(.unknown) }
     private var settingsModel: SettingsModel?
     /// Скачивание моделей живёт дольше окна настроек (см. ModelDownloads).
     let downloads: ModelDownloads
@@ -1166,6 +1188,8 @@ final class WindowManager: NSObject, NSWindowDelegate {
             self?.onSettingsChanged() ?? ""
         }
         model.askNotificationsHandler = askNotifications
+        model.calendarHandler = calendar
+        model.askCalendarHandler = askCalendar
         settingsModel = model
         // MEETSCRIBE_SETTINGS_HEIGHT — только для проверки: высокое окно целиком попадает на один снимок.
         let height = ProcessInfo.processInfo.environment["MEETSCRIBE_SETTINGS_HEIGHT"].flatMap(Double.init) ?? 680

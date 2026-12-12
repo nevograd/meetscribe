@@ -15,6 +15,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let log: LogFile
     let supervisor: EngineSupervisor
     let notifier = Notifier()
+    /// Снимок событий календаря для движка: тема встречи в имени папки.
+    let calendar = CalendarFeed()
     let windows: WindowManager
     /// Проверочный запуск: не просить разрешений и не трогать уведомления (MEETSCRIBE_NO_PROMPTS=1).
     let quiet: Bool
@@ -73,6 +75,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         windows.askNotifications = { [weak self] done in
             if let self { self.notifier.requestPermission(done) } else { done(.unknown) }
         }
+        calendar.log = { [weak self] in self?.log.line($0) }
+        windows.calendar = { [weak self] in self?.calendar.permission ?? .unknown }
+        windows.askCalendar = { [weak self] done in
+            if let self { self.calendar.requestAccess(done) } else { done(.unknown) }
+        }
         if !quiet { requestPermissions() }
 
         supervisor.onStatus = { [weak self] in self?.engineStatus($0) }
@@ -127,6 +134,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             log.line("нет разрешения «Запись экрана» — запрашиваю")
             CGRequestScreenCaptureAccess()
         }
+        if calendar.permission == .notDetermined {
+            log.line("доступа к календарю нет — запрашиваю (тема встречи в имени папки)")
+            calendar.requestAccess()
+        }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             let log = self.log
             AVCaptureDevice.requestAccess(for: .audio) { granted in
@@ -147,6 +158,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status = s
         if s.event == "started" {
             recordingsDir = s.data?["recordings"]?.string
+            if let dir = recordingsDir, !quiet { calendar.start(recordings: dir) }
             let screen = s.data?["screen_capture"]?.bool
             log.line("движок сообщил о запуске: записи в \(recordingsDir ?? "?"), «Запись экрана» у движка: \(screen.map { $0 ? "есть" : "НЕТ" } ?? "неизвестно")")
         }

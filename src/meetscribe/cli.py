@@ -13,10 +13,13 @@ from .config import Config, load_config
 
 
 def _session_dir(cfg: Config, token: str) -> Path:
+    from .titles import resolve
+    from .util import nfc
+    token = nfc(token)              # имя с «й» и «ё» из приложения приходит разложенным (правило 9)
     p = Path(token).expanduser()
     if p.is_dir():
         return p.resolve()
-    cand = cfg.recordings_dir / token
+    cand = cfg.recordings_dir / resolve(cfg.recordings_dir, token)   # встречу могли переименовать
     if cand.is_dir():
         return cand
     raise SystemExit(f"сессия не найдена: {token} (искал и в {cfg.recordings_dir})")
@@ -378,14 +381,71 @@ def cmd_models(cfg: Config, args) -> int:
 def cmd_trash(cfg: Config, args) -> int:
     """Встречу или только её аудио — в Корзину (пункты «Удалить встречу» и «Удалить все аудио» в меню приложения)."""
     from .removal import RemovalError, trash_audio, trash_meeting
+    from .titles import resolve
     from .util import nfc
     try:
-        res = (trash_audio if args.audio else trash_meeting)(cfg.recordings_dir, nfc(args.session))
+        session = resolve(cfg.recordings_dir, nfc(args.session))
+        res = (trash_audio if args.audio else trash_meeting)(cfg.recordings_dir, session)
     except RemovalError as e:
         print(f"ошибка: {e}", file=sys.stderr)
         return 1
     print(json.dumps(res, ensure_ascii=False))
     return 0
+
+
+def cmd_retitle(cfg: Config, args) -> int:
+    """Имя папки встречи «<дата время> — <тема>»: тема из --title, иначе из календаря, иначе из итогов
+    (с --ask-model — модель придумает её по готовым итогам). Без темы имя старого вида станет новым."""
+    from . import minutes, titles
+    from .util import nfc, read_json, write_json_atomic
+    root = cfg.recordings_dir
+    if args.all:
+        names = sorted(d.name for d in root.iterdir() if d.is_dir() and not d.name.startswith((".", "_")))
+    elif args.sessions:
+        names = [_session_dir(cfg, t).name for t in args.sessions]
+    else:
+        print("ошибка: укажите встречу или --all", file=sys.stderr)
+        return 2
+    backend = None
+    failed = 0
+    out = []
+    for name in names:
+        sd = root / name
+        item = {"session": name, "source": None}
+        try:
+            if titles.session_time(name) is None:
+                raise titles.RenameError("имя папки не похоже на дату и время")
+            if args.title is not None:
+                title, item["source"] = nfc(args.title), "manual"
+            elif titles.title_of(name):
+                title = None                                   # тема уже есть — не трогаем
+            else:
+                title, item["source"] = titles.find_title(root, sd)
+                if not title and args.ask_model and minutes.summary_path(sd).exists():
+                    backend = backend or minutes.get_backend(cfg, cfg.summary.backend)
+                    title = minutes.title_from_summary(sd, backend)
+                    if title:
+                        item["source"] = "summary"
+                        st = read_json(sd / minutes.SUMMARY_STATE, None)
+                        if isinstance(st, dict) and st.get("state") == "done":
+                            write_json_atomic(sd / minutes.SUMMARY_STATE, {**st, "title": title})
+            if args.dry_run:
+                why = titles.busy_reason(sd)
+                if why:
+                    raise titles.RenameError(why)
+                item["new"] = titles.target_name(root, name, title)
+            else:
+                item["new"] = titles.rename(root, name, title, cfg.speakers.min_person_speech_s)
+        except (titles.RenameError, minutes.MinutesError, OSError) as e:
+            failed += 1
+            item["error"] = str(e)
+        out.append(item)
+        if not args.json:
+            line = f"{name} -> {item['new']}" if "new" in item else f"{name}: {item['error']}"
+            print(line + (f" ({item['source']})" if item.get("source") and "new" in item else ""), flush=True)
+    if args.json:
+        print(json.dumps({"dry_run": bool(args.dry_run), "sessions": out}, ensure_ascii=False))
+    return 1 if failed else 0
 
 
 def cmd_cleanup(cfg: Config, args) -> int:
@@ -579,6 +639,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--audio", action="store_true",
                    help="только аудио: дорожки, mp3, фрагменты; стенограмма и итоги остаются")
     p.set_defaults(fn=cmd_trash)
+    p = sub.add_parser("retitle", help="имя папки встречи «дата время — тема»: тема из календаря или итогов")
+    p.add_argument("sessions", nargs="*")
+    p.add_argument("--all", action="store_true", help="все встречи в папке записей")
+    p.add_argument("--title", default=None, help="своя тема; пустая строка — убрать тему из имени")
+    p.add_argument("--ask-model", action="store_true",
+                   help="нет темы в календаре и в итогах — пусть модель итогов придумает её по готовым итогам")
+    p.add_argument("--dry-run", action="store_true", help="только показать, что получится")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_retitle)
     p = sub.add_parser("compare", help="прогнать модели распознавания по одной записи (тексты в <сессия>/compare/)")
     p.add_argument("session")
     p.add_argument("--models", default="", help="через запятую; по умолчанию все: whisper_mlx,parakeet,gigaam")

@@ -45,6 +45,13 @@ import Testing
         #expect(SessionInfo.prettyName("2026-12-04_1426_2") == "04.12.2026 14:26 (2)")
         #expect(SessionInfo.prettyName("test-20260101-120000") == "test-20260101-120000")
         #expect(SessionInfo.prettyName("планёрка") == "планёрка")
+        // новый вид: «дата время — тема» (решение 12.12.2026)
+        #expect(SessionInfo.prettyName("2026-12-08 11.02") == "08.12.2026 11:02")
+        #expect(SessionInfo.prettyName("2026-12-08 11.02 — Планёрка по Mango") == "08.12.2026 11:02 — Планёрка по Mango")
+        #expect(SessionInfo.prettyName("2026-12-08 11.02 — Планёрка (2)") == "08.12.2026 11:02 — Планёрка (2)")
+        let long = SessionInfo.prettyName("2026-12-08 11.02 — " + String(repeating: "апельсин ", count: 10), maxTitle: 20)
+        #expect(long.hasPrefix("08.12.2026 11:02 — апельсин") && long.hasSuffix("…") && long.count <= 16 + 3 + 20 + 1)
+        #expect(SessionInfo.prettyName("2026-12-08 11.0x") == "2026-12-08 11.0x")
     }
 }
 
@@ -437,6 +444,34 @@ import Testing
         let sent = Glossary.json(["Нью-Йорк", "Кавычка \"тут\"", "а/б"])
         let back = try JSONDecoder().decode([String].self, from: Data(sent.utf8))
         #expect(back == ["Нью-Йорк", "Кавычка \"тут\"", "а/б"] && sent.contains("Нью-Йорк") && Glossary.json([]) == "[]")
+    }
+}
+
+@Suite struct CalendarForEngine {
+    @Test func snapshotForTheEngine() throws {
+        let tz = TimeZone(secondsFromGMT: 3 * 3600)!
+        let now = Date(timeIntervalSince1970: 1_796_371_200)              // 2026-12-04 08:00 UTC = 11:00 по Москве
+        let events = [CalendarEvent(title: "Позже", start: now.addingTimeInterval(3600), end: now.addingTimeInterval(5400)),
+                      CalendarEvent(title: "Планёрка по Mango", start: now, end: now.addingTimeInterval(1800))]
+        let data = CalendarSnapshot.json(access: .full, now: now, events: events, timeZone: tz)
+        let obj = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(obj["access"] as? String == "full" && obj["updated_at"] as? String == "2026-12-04T11:00:00+03:00")
+        #expect(obj["from"] as? String == "2026-11-20T11:00:00+03:00" && obj["to"] as? String == "2026-12-05T11:00:00+03:00")
+        let list = try #require(obj["events"] as? [[String: String]])
+        #expect(list.map { $0["title"] } == ["Планёрка по Mango", "Позже"])          // по времени начала
+        #expect(list[0]["start"] == "2026-12-04T11:00:00+03:00" && list[0]["end"] == "2026-12-04T11:30:00+03:00")
+
+        // без доступа — ни событий, ни диапазона: прежние события в файле затираются
+        let denied = try #require(try JSONSerialization.jsonObject(
+            with: CalendarSnapshot.json(access: .denied, now: now, events: events, timeZone: tz)) as? [String: Any])
+        #expect(denied["access"] as? String == "denied" && denied["events"] == nil && denied["from"] == nil)
+    }
+
+    @Test func permissionTexts() {
+        #expect(CalendarPermission.notDetermined.canAsk && !CalendarPermission.denied.canAsk)
+        #expect(CalendarPermission.full.note.contains("из события календаря"))
+        #expect(CalendarPermission.denied.note.contains("придумывает модель итогов"))
+        #expect(CalendarPermission.notDetermined.note.contains("«Разрешить…»"))
     }
 }
 

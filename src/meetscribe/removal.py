@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .status import audio_paths, disk_bytes, read_status, summary_info
+from .status import audio_paths, busy_reason, disk_bytes, read_status
 from .util import move_to_trash
 
 
@@ -28,15 +28,7 @@ def session_dir(recordings_dir: Path, session: str) -> Path:
     return d
 
 
-def _busy(d: Path) -> str | None:
-    state = read_status(d).get("state")
-    if state == "recording":
-        return "идёт запись этой встречи"
-    if state == "running":
-        return "встреча сейчас обрабатывается"
-    if summary_info(d)["state"] == "running":
-        return "пишутся итоги этой встречи"
-    return None
+_busy = busy_reason
 
 
 def trash_meeting(recordings_dir: Path, session: str) -> dict:

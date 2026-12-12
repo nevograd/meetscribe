@@ -11,7 +11,9 @@ STDLIB_ONLY = ["voices.py", "naming.py", "render.py", "status.py", "util.py", "m
                "replacements.py", "retention.py",
                # итоги встречи: от него зависит naming.py (имя спикера подставляется и в готовые итоги),
                # а ему нужны ключи служб (связка ключей macOS через её программу)
-               "minutes.py", "keys.py"]
+               "minutes.py", "keys.py",
+               # имя папки встречи «дата время — тема»: от него зависят status, minutes и команда retitle из чата
+               "titles.py"]
 
 
 def test_stdlib_only():

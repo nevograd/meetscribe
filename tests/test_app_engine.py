@@ -79,7 +79,7 @@ def test_pause_blocks_autostart_and_resume_starts(cfg):
     e.paused = False
     e.tick(2)
     assert e.w.recording
-    assert e.events[-1] == ("recording_started", {"session": "2026-12-04_1100", "manual": False, "app": "Созвон"})
+    assert e.events[-1] == ("recording_started", {"session": "2026-12-04 11.00", "manual": False, "app": "Созвон"})
 
 
 def test_pause_does_not_stop_running_recording(cfg):
@@ -103,7 +103,7 @@ def test_record_now_without_window_runs_until_stop(cfg):
     assert not e.w.recording
     kind, data = e.events[-1]
     assert kind == "recording_stopped" and data["result"] == "recorded" and data["reason"] == "остановлено вручную"
-    assert read_status(cfg.recordings_dir / "2026-12-04_1100")["state"] == "recorded"
+    assert read_status(cfg.recordings_dir / "2026-12-04 11.00")["state"] == "recorded"
 
 
 def test_record_now_works_while_paused(cfg):
@@ -150,7 +150,7 @@ def test_discard_moves_session_to_trash_and_holds(cfg):
     e = Env(cfg)
     e.wins = [win()]
     e.tick(2)
-    sd = cfg.recordings_dir / "2026-12-04_1100"
+    sd = cfg.recordings_dir / "2026-12-04 11.00"
     e.w.command("discard")
     e.tick()
     kind, data = e.events[-1]
@@ -167,7 +167,7 @@ def test_discard_without_trash_marks_discarded(cfg):
     e.tick(2)
     e.w.command("discard")
     e.tick()
-    assert read_status(cfg.recordings_dir / "2026-12-04_1100")["state"] == "discarded"
+    assert read_status(cfg.recordings_dir / "2026-12-04 11.00")["state"] == "discarded"
     assert e.events[-1][1]["result"] == "discarded"
 
 
@@ -322,8 +322,8 @@ def test_silence_stops_recording_held_by_a_leftover_window(cfg):
     assert not e.w.recording
     stopped = [d for k, d in e.events if k == "recording_stopped"][-1]
     assert stopped["result"] == "recorded" and stopped["reason"] == "тишина на обеих дорожках 10 мин"
-    assert e.events[-1] == ("silence_stop", {"session": "2026-12-04_1100", "silent_s": 600, "window_left": True})
-    assert read_status(cfg.recordings_dir / "2026-12-04_1100")["state"] == "recorded"
+    assert e.events[-1] == ("silence_stop", {"session": "2026-12-04 11.00", "silent_s": 600, "window_left": True})
+    assert read_status(cfg.recordings_dir / "2026-12-04 11.00")["state"] == "recorded"
     assert set(e.tails) == {35.0}                # замер раз в 30 с, с перекрытием 5 с
     e.tick(60)                                   # служебное окно на месте — новая запись не начинается
     assert not e.w.recording and len(e.rec.started) == 1
@@ -716,7 +716,7 @@ def test_recording_status_keeps_recorder_pid(cfg):
     e.rec.proc = type("P", (), {"pid": 4242})()
     e.wins = [win()]
     e.tick(2)
-    assert read_status(cfg.recordings_dir / "2026-12-04_1100")["recorder_pid"] == 4242
+    assert read_status(cfg.recordings_dir / "2026-12-04 11.00")["recorder_pid"] == 4242
 
 
 def test_unwritable_recordings_dir_is_rejected_and_reported(tmp_path, capsys):

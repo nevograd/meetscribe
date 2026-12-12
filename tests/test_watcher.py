@@ -88,14 +88,14 @@ def test_start_needs_debounce_then_stop_after_grace(cfg):
     e.tick()
     assert not e.w.recording                       # 1 опрос из 2
     e.tick()
-    assert e.w.recording and e.rec.started == ["2026-12-03_1530"]
+    assert e.w.recording and e.rec.started == ["2026-12-03 15.30"]
     e.wins = []
     for _ in range(4):                              # 8 c < 10 c
         e.tick()
     assert e.w.recording
     e.tick(); e.tick()                              # >= 10 c
     assert not e.w.recording
-    st = read_status(cfg.recordings_dir / "2026-12-03_1530")
+    st = read_status(cfg.recordings_dir / "2026-12-03 15.30")
     assert st["state"] == "discarded" or st["state"] == "recorded"
 
 
@@ -108,7 +108,7 @@ def test_long_meeting_marked_recorded(cfg):
     e.wins = []
     for _ in range(6):
         e.tick()
-    st = read_status(cfg.recordings_dir / "2026-12-03_1530")
+    st = read_status(cfg.recordings_dir / "2026-12-03 15.30")
     assert st["state"] == "recorded" and st["duration_s"] >= 5
 
 
@@ -120,7 +120,7 @@ def test_short_recording_discarded(cfg):
     e.wins = []
     for _ in range(6):
         e.tick()
-    assert read_status(cfg.recordings_dir / "2026-12-03_1530")["state"] == "discarded"
+    assert read_status(cfg.recordings_dir / "2026-12-03 15.30")["state"] == "discarded"
 
 
 def test_flicker_does_not_start(cfg):

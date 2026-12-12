@@ -17,6 +17,7 @@ from .merge import (absorb_low_speech, assign_words_to_speakers, build_utterance
 from .models import Utterance
 from .render import low_speech, render_txt, speaker_counts, summary
 from .status import MARKER, read_status, write_status
+from .titles import session_time
 from .util import now_iso, read_json, write_json_atomic, write_text_atomic
 from .voices import VoiceDB, match_clusters
 
@@ -27,10 +28,9 @@ MEETING_VERSION = 2
 
 
 def _started_at(session_dir: Path) -> str:
-    try:
-        return datetime.strptime(session_dir.name[:15], "%Y-%m-%d_%H%M").astimezone().isoformat(timespec="seconds")
-    except ValueError:
-        pass
+    t = session_time(session_dir.name)            # «2026-12-08 11.02 — Тема» или старое «2026-12-08_1102»
+    if t is not None:
+        return t.astimezone().isoformat(timespec="seconds")
     manifest = read_json(session_dir / "manifest.json", {}) or {}
     for key in ("started_at", "start", "start_time"):
         if isinstance(manifest.get(key), str):

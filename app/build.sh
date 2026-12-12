@@ -78,6 +78,10 @@ cat > "$PLIST" <<PLIST
     <string>Meetscribe записывает ваш голос на встречах. Запись остаётся на этом Mac.</string>
     <key>NSDocumentsFolderUsageDescription</key>
     <string>В папке «Документы» лежат записи встреч, стенограммы и настройки Meetscribe.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Meetscribe берёт тему встречи из события календаря, чтобы назвать папку записи. Календарь остаётся на этом Mac.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Meetscribe берёт тему встречи из события календаря, чтобы назвать папку записи. Календарь остаётся на этом Mac.</string>
 </dict>
 </plist>
 PLIST
