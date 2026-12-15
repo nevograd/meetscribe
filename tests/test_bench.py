@@ -1,9 +1,10 @@
-"""Бенчмарк терминов и черновик эталона — на выдуманном разговоре."""
+"""Бенчмарк терминов, черновик эталона и поиск вариантов для глоссария — на выдуманном разговоре."""
 import csv
+import json
 
 import pytest
 
-from meetscribe import bench
+from meetscribe import bench, glossary_mine
 from meetscribe import glossary as gloss
 from meetscribe import textalign as ta
 from meetscribe.cli import main
@@ -223,3 +224,41 @@ def test_reference_draft_for_a_time_range(files, capsys):
     assert main(["--config", str(conf), "bench-ref", "--ref-full", str(files / "ref.txt"), "--hyp", str(files / "hyp.txt"),
                  "--from", "1:00", "--to", "2:00", "--out", str(out)]) == 0
     assert out.read_text(encoding="utf-8") == draft and "совпало 7" in capsys.readouterr().out
+
+
+# ---- поиск вариантов -------------------------------------------------------------------------------------
+
+def test_mining_lists_how_terms_are_heard(files):
+    g = gloss.loads("terms:\n  - canonical: Pelican\n  - canonical: 8Wave\n    aliases: [эйт-вейв]\n")
+    utts = bench.load_transcript(files / "hyp.txt") + bench.load_transcript(files / "hyp.txt")[:1]
+    found = glossary_mine.mine(utts, REF + "Матвей: Сегодня смотрим Pelican и walnut.\n", g)
+    by = {(c["term"], c["heard"]): c for c in found}
+    assert set(by) == {("Pelican", "пеликен"), ("Pelican", "пиликэна"), ("walnut", "волнат"),
+                       ("lemon drop", "лемон дроп"), ("8Wave", "эйт вейве"), ("bonus_track", "бонус трек")}
+    assert found[0]["count"] == 2 and {found[0]["term"], found[1]["term"]} == {"Pelican", "walnut"}   # частые — первыми
+    assert by[("Pelican", "пеликен")]["known"] and by[("Pelican", "пеликен")]["covered"]      # глоссарий уже ловит
+    assert by[("8Wave", "эйт вейве")]["covered"]
+    w = by[("walnut", "волнат")]
+    assert (w["known"], w["covered"], w["count"]) == (False, False, 2) and w["score"] > 0.8
+    snip = glossary_mine.snippet(found)
+    assert "  - canonical: walnut\n    aliases: [волнат]\n" in snip and "canonical: bonus_track" in snip
+    assert "Pelican" not in snip and "8Wave" not in snip      # то, что уже исправляется, в заготовку не идёт
+    assert set(gloss.loads("terms:\n" + snip).canonicals()) == {"walnut", "lemon drop", "bonus_track"}
+    assert glossary_mine.stem("пеликена") == "пеликен" and glossary_mine.stem("лемон дроп") == "лемон дроп"
+
+
+def test_mine_command_only_shows_and_never_writes(files, capsys):
+    conf = bench_cfg(files).root / "config.toml"
+    before = (files / "glossary.yaml").read_text(encoding="utf-8")
+    (files / "small.yaml").write_text("terms:\n  - canonical: Pelican\n", encoding="utf-8")
+    args = ["--config", str(conf), "glossary", "mine", "--hyp", str(files / "hyp.txt"), "--ref", str(files / "ref.txt"),
+            "--glossary", str(files / "small.yaml")]
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "волнат -> walnut" in out and "[термина нет в глоссарии]" in out and "вставьте сами" in out
+    assert "пеликен -> Pelican" not in out                    # уже исправляется — без --all не показывается
+    assert main(args + ["--all", "--json"]) == 0
+    assert {c["term"] for c in json.loads(capsys.readouterr().out)} >= {"Pelican", "walnut", "8Wave"}
+    assert (files / "glossary.yaml").read_text(encoding="utf-8") == before
+    assert (files / "small.yaml").read_text(encoding="utf-8") == "terms:\n  - canonical: Pelican\n"
+    assert main(["--config", str(conf), "glossary", "mine", "--hyp", str(files / "hyp.txt")]) == 2      # эталон не дан

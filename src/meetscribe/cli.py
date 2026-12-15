@@ -578,7 +578,7 @@ def _glossary_info(cfg: Config) -> dict:
 
 
 def cmd_glossary(cfg: Config, args) -> int:
-    """Глоссарий: показать, проверить, создать, дописать вариант, применить к готовой стенограмме."""
+    """Глоссарий: показать, проверить, создать, найти варианты по эталону, дописать вариант."""
     from . import glossary as gloss
     from .util import nfc
     path = cfg.glossary_path
@@ -624,7 +624,35 @@ def cmd_glossary(cfg: Config, args) -> int:
             return 1
         print(json.dumps(_glossary_info(cfg), ensure_ascii=False) if args.json else f"записано в {path}")
         return 0
-    return _glossary_apply(cfg, args)
+    if args.action == "apply":
+        return _glossary_apply(cfg, args)
+    # mine
+    from . import bench, glossary_mine
+    if not args.ref:
+        print("нужен эталон: --ref <текст той же встречи>", file=sys.stderr)
+        return 2
+    try:
+        g = gloss.read(Path(args.glossary).expanduser()) if args.glossary else gloss.load(cfg)
+        hyp = _transcript_path(cfg, args.session or args.hyp)
+        cands = glossary_mine.mine(bench.load_transcript(hyp), Path(args.ref).expanduser().read_text(encoding="utf-8"), g)
+    except (gloss.GlossaryError, bench.BenchError, OSError) as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    shown = [c for c in cands if (args.all or not c["covered"]) and c["score"] >= args.min_score]
+    if args.json:
+        print(json.dumps(shown, ensure_ascii=False))
+        return 0
+    if not shown:
+        print("новых вариантов не нашлось")
+        return 0
+    print("сколько  как слышится -> как писать  (сходство)")
+    for c in shown:
+        marks = ("" if c["known"] else "  [термина нет в глоссарии]") + ("  [уже исправляется]" if c["covered"] else "")
+        print(f"{c['count']:>6}  {c['heard']} -> {c['term']}  ({c['score']:.2f}){marks}")
+    snip = glossary_mine.snippet(shown)
+    if snip:
+        print("\nЗаготовка для glossary.yaml (проверьте и вставьте сами — программа глоссарий не меняет):\n" + snip, end="")
+    return 0
 
 
 def _transcript_path(cfg: Config, token: str | None) -> Path:
@@ -849,9 +877,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", default="bakeoff")
     p.set_defaults(fn=cmd_bakeoff)
 
-    p = sub.add_parser("glossary", help="глоссарий терминов: показать, проверить, создать, применить к стенограмме")
-    p.add_argument("action", choices=["show", "check", "init", "add", "apply"])
-    p.add_argument("session", nargs="?", help="для apply: встреча (имя или путь)")
+    p = sub.add_parser("glossary", help="глоссарий терминов: показать, проверить, создать, найти варианты по эталону")
+    p.add_argument("action", choices=["show", "check", "init", "mine", "add", "apply"])
+    p.add_argument("session", nargs="?", help="для mine и apply: встреча (имя или путь)")
+    p.add_argument("--ref", help="для mine: эталонный текст той же встречи")
+    p.add_argument("--hyp", help="для mine: стенограмма файлом (.txt или .json) вместо имени встречи")
+    p.add_argument("--glossary", help="для mine: другой файл глоссария")
+    p.add_argument("--all", action="store_true", help="для mine: показать и то, что глоссарий уже исправляет")
+    p.add_argument("--min-score", type=float, default=0.3, help="для mine: скрыть пары с меньшим сходством")
     p.add_argument("--term", help="для add: как писать")
     p.add_argument("--alias", help="для add: как это слово распознаётся на слух")
     p.add_argument("--exception", help="для add: обычное слово, которое заменять нельзя")
