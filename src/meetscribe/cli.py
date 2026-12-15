@@ -627,6 +627,20 @@ def cmd_glossary(cfg: Config, args) -> int:
     return _glossary_apply(cfg, args)
 
 
+def _transcript_path(cfg: Config, token: str | None) -> Path:
+    """Стенограмма по пути к файлу или по имени встречи (у встречи — текст до правок, если он сохранён)."""
+    from . import bench
+    if not token:
+        raise bench.BenchError("нужна стенограмма: имя встречи или --hyp <файл>")
+    p = Path(token).expanduser()
+    if p.is_file():
+        return p
+    found = bench.find_transcript(_session_dir(cfg, token))
+    if found is None:
+        raise bench.BenchError(f"у встречи {token} ещё нет стенограммы")
+    return found
+
+
 def _glossary_apply(cfg: Config, args) -> int:
     """Применить глоссарий к готовой стенограмме без нового распознавания."""
     from . import postprocess
@@ -669,6 +683,55 @@ def _glossary_apply(cfg: Config, args) -> int:
         write_json_atomic(sd / f"{name}.json", meeting)
         write_text_atomic(sd / f"{name}.txt", render_txt(meeting, thr))
     print(json.dumps({"session": name, "dry_run": False, **counts}, ensure_ascii=False))
+    return 0
+
+
+def cmd_bench(cfg: Config, args) -> int:
+    """Бенчмарк терминов на фрагменте встречи (bench.py)."""
+    from . import bench
+    from . import glossary as gloss
+    from .textalign import parse_time
+    try:
+        g = gloss.read(Path(args.glossary).expanduser()) if args.glossary else gloss.load(cfg)
+        t0 = parse_time(args.start) if args.start else 0.0
+        t1 = parse_time(args.end) if args.end else None
+        audio_path = None
+        if args.audio:
+            audio_path = Path(args.audio).expanduser()
+            if not audio_path.exists():
+                audio_path = _session_dir(cfg, args.audio)
+        res = bench.run(cfg, audio_path, Path(args.ref).expanduser(), g, [s for s in args.systems.split(",") if s],
+                        t0, t1, Path(args.hyp).expanduser() if args.hyp else None,
+                        Path(args.out).expanduser() if args.out else None,
+                        log=lambda m: print(m, file=sys.stderr, flush=True))
+    except (gloss.GlossaryError, bench.BenchError, ValueError, OSError) as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(bench.table(res))
+        print(f"\nотчёт: {res['out']} (bench.csv, bench_terms.csv, тексты систем и разбор правок)")
+    return 0 if all("error" not in r for r in res["systems"].values()) else 1
+
+
+def cmd_bench_ref(cfg: Config, args) -> int:
+    """Черновик эталона для фрагмента: участок полного эталона, который соответствует времени в стенограмме."""
+    from . import bench
+    from .textalign import parse_time
+    from .util import write_text_atomic
+    try:
+        utts = bench.load_transcript(_transcript_path(cfg, args.hyp))
+        t0 = parse_time(args.start) if args.start else 0.0
+        t1 = parse_time(args.end) if args.end else None
+        draft, info = bench.ref_draft(Path(args.ref_full).expanduser().read_text(encoding="utf-8"), utts, t0, t1)
+    except (bench.BenchError, ValueError, OSError) as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    out = Path(args.out).expanduser()
+    write_text_atomic(out, draft)
+    print(f"черновик: {out} — слов в эталоне {info['ref_words']}, в стенограмме {info['hyp_words']}, "
+          f"совпало {info['matched']} ({info['matched_share']:.0%}). Проверьте начало и конец глазами.")
     return 0
 
 
@@ -797,6 +860,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--force", action="store_true", help="для init: заменить существующий файл (прежний — в .bak)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_glossary)
+    p = sub.add_parser("bench", help="бенчмарк терминов на фрагменте встречи: WER, полнота терминов, ложные замены")
+    p.add_argument("--audio", help="запись (файл) или встреча (папка или имя): нужна системам, которые распознают заново")
+    p.add_argument("--ref", required=True, help="эталонный текст фрагмента, выверенный вручную")
+    p.add_argument("--hyp", help="готовая стенограмма (.txt или .json); по умолчанию — из папки встречи")
+    p.add_argument("--glossary", help="файл глоссария; по умолчанию — глоссарий из настроек")
+    p.add_argument("--systems", default="gigaam,gigaam+glossary",
+                   help="через запятую: gigaam, gigaam+glossary, gigaam+glossary+llm, whisper_prompt, parakeet")
+    p.add_argument("--from", dest="start", help="начало фрагмента: 12:30, 1:02:30 или секунды")
+    p.add_argument("--to", dest="end", help="конец фрагмента")
+    p.add_argument("--out", help="папка отчёта; по умолчанию — bench рядом с эталоном")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_bench)
+    p = sub.add_parser("bench-ref", help="черновик эталона для фрагмента: вырезать участок из полного эталона без таймкодов")
+    p.add_argument("--ref-full", required=True, help="полный эталонный текст встречи")
+    p.add_argument("--hyp", required=True, help="стенограмма той же встречи: файл или имя встречи")
+    p.add_argument("--from", dest="start", help="начало фрагмента")
+    p.add_argument("--to", dest="end", help="конец фрагмента")
+    p.add_argument("--out", required=True, help="куда записать черновик")
+    p.set_defaults(fn=cmd_bench_ref)
+
     args = ap.parse_args(argv)
     if args.config:
         # Дочерние процессы (обработка сессии) должны читать тот же конфиг, что и демон.
