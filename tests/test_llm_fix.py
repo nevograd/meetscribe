@@ -240,7 +240,7 @@ def test_pipeline_with_the_llm_pass(cfg, tmp_path, monkeypatch):
     assert [u["text"] for u in meeting["utterances"]] == ["Спросим у Матвея про логи.", "Да, спросим", "Ждём ответ до пятницы."]
     assert meeting["notes"] == ["правки языковой модели: применено 1, отклонено 1"]
     data = read_json(sd / f"{sd.name}.fixes.json")
-    assert data["counts"] == {"applied": 1, "ask": 0, "rejected": 1}
+    assert data["counts"] == {"applied": 1, "ask": 0, "rejected": 1, "questions": 0}
     assert [(f["reason"], f["status"], f["utterance"]) for f in data["fixes"]] == [("llm", "applied", 1), ("llm", "rejected", 3)]
     assert data["fixes"][1]["note"] == "не похоже по звучанию" and "_span" not in data["fixes"][0]
     assert "Спросим у Матвэя про логи." in (sd / f"{sd.name}.raw.txt").read_text(encoding="utf-8")

@@ -337,7 +337,7 @@ def test_pipeline_fixes_terms_and_keeps_the_raw_text(cfg):
     assert txt.splitlines()[:5] == raw.splitlines()[:5]       # шапка и формат строк те же
     assert [line.split("] ")[0] for line in txt.splitlines()[6:]] == [line.split("] ")[0] for line in raw.splitlines()[6:]]
     data = read_json(sd / f"{name}.fixes.json")
-    assert data["version"] == 1 and data["counts"] == {"applied": 3, "ask": 0, "rejected": 0}
+    assert data["version"] == 1 and data["counts"] == {"applied": 3, "ask": 0, "rejected": 0, "questions": 0}
     assert data["glossary"] == {"source": "glossary.yaml", "terms": 7, "aliases": 4, "people": 2, "exceptions": 1}
     first = data["fixes"][0]
     assert first == {"from": "пеликена", "to": "Pelican", "term": "Pelican", "reason": "fuzzy", "score": first["score"],

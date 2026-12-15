@@ -102,12 +102,16 @@ def public(rec: dict) -> dict:
 
 
 def save_fixes(session_dir: Path, result: Result) -> Path:
+    from .questions import question_count
+
     path = fixes_path(session_dir)
     write_json_atomic(path, {
         "version": FIXES_VERSION,
         "created_at": now_iso(),
         "glossary": result.glossary,
-        "counts": {s: result.count(s) for s in ("applied", "ask", "rejected")},
+        # questions — сколько вопросов владельцу (одно слово в разных репликах и падежах — один вопрос)
+        "counts": {**{s: result.count(s) for s in ("applied", "ask", "rejected")},
+                   "questions": question_count(result.fixes)},
         "fixes": [public(f) for f in result.fixes],
     })
     return path

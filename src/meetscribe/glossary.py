@@ -266,6 +266,16 @@ def dumps(glossary: Glossary) -> str:
     return "\n".join(lines) + "\n"
 
 
+def ensure_file(cfg) -> Path:
+    """Файл глоссария для правки. Если его ещё нет, создаётся из терминов и замен в настройках: иначе первая
+    же дописанная строка стала бы всем глоссарием, а прежние термины перестали бы читаться."""
+    path = cfg.glossary_path
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write(path, from_settings(cfg.asr.glossary, cfg.asr.replacements))
+    return path
+
+
 def write(path: Path, glossary: Glossary) -> None:
     text = dumps(glossary)
     loads(text)                                        # то, что записали, обязано читаться

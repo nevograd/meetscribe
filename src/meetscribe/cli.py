@@ -170,6 +170,32 @@ def cmd_who(cfg: Config, args) -> int:
     return 0
 
 
+def cmd_words(cfg: Config, args) -> int:
+    """Слова, в которых программа не уверена: список вопросов (list) и ответ владельца (answer)."""
+    from .postprocess.questions import QuestionError, answer, questions
+    from .util import nfc
+    sd = _session_dir(cfg, args.session)
+    try:
+        if args.action == "list":
+            res = questions(sd, cfg, clips=not args.no_clips)
+            if not args.json:
+                # сами слова и реплики — только в JSON для окна: текст встреч в журнал и на экран не выводится
+                print(f"{res['session']}: вопросов о словах — {len(res['questions'])}"
+                      + (f", глоссарий: {res['glossary']}" if res["questions"] else ""))
+                return 0
+        else:
+            if not args.word:
+                print("нужно: meetscribe words answer <сессия> <слово> --to <как писать> | --keep | --skip", file=sys.stderr)
+                return 2
+            res = answer(sd, cfg, nfc(args.word), to=nfc(args.to) if args.to is not None else None,
+                         keep=args.keep, skip=args.skip, learn=not args.no_glossary)
+    except QuestionError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
 def cmd_config(cfg: Config, args) -> int:
     from .config import default_config_path
     from .config_edit import ConfigEditError, parse_value, set_value, snapshot, target_file
@@ -780,6 +806,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("session")
     p.add_argument("--clips", type=int, default=3, help="сколько фрагментов речи нарезать на спикера (0 — не резать)")
     p.set_defaults(fn=cmd_who)
+    p = sub.add_parser("words", help="слова, в которых программа не уверена: вопросы и ответы (окно «Что это за слово?»)")
+    p.add_argument("action", choices=["list", "answer"])
+    p.add_argument("session")
+    p.add_argument("word", nargs="?", help="для answer: слово из вопроса (его id или любая форма)")
+    p.add_argument("--to", help="для answer: как писать — слово исправится в стенограмме, вариант уйдёт в глоссарий")
+    p.add_argument("--keep", action="store_true", help="для answer: это обычное слово — в исключения глоссария")
+    p.add_argument("--skip", action="store_true", help="для answer: не спрашивать у этой встречи")
+    p.add_argument("--no-glossary", action="store_true", help="для answer: глоссарий не менять")
+    p.add_argument("--no-clips", action="store_true", help="для list: не резать звуковые фрагменты")
+    p.add_argument("--json", action="store_true", help="для list: вопросы целиком (слова, реплики, фрагменты)")
+    p.set_defaults(fn=cmd_words)
     p = sub.add_parser("config", help="показать или изменить настройки (для окна настроек приложения)")
     p.add_argument("action", choices=["get", "set"])
     p.add_argument("key", nargs="?")

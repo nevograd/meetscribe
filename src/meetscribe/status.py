@@ -100,11 +100,23 @@ def sessions(recordings_dir: Path, limit: int | None = None) -> list[dict]:
             "txt": str(txt) if txt.exists() else None,
             "mp3": str(mp3) if mp3.exists() else None,
             "audio_bytes": disk_bytes(audio_paths(d)),
+            "word_questions": word_questions(d),
             "summary": summ["path"],
             "summary_state": summ["state"],
             "summary_message": summ["message"],
         })
     return out
+
+
+def word_questions(session_dir: Path) -> int:
+    """Сколько слов встречи ждут ответа владельца («Что это за слово?»): счётчик из <имя>.fixes.json."""
+    session_dir = Path(session_dir)
+    data = read_json(session_dir / f"{session_dir.name}.fixes.json", None)
+    counts = data.get("counts") if isinstance(data, dict) else None
+    if not isinstance(counts, dict):
+        return 0
+    n = counts.get("questions", counts.get("ask", 0))
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
 
 
 def summary_path(session_dir: Path) -> Path:
