@@ -79,10 +79,11 @@ def test_meeting_is_cut_into_blocks_with_context():
     ('```json\n[{"id": 2, "from": "а", "to": "б"}]\n```', [{"id": 2, "from": "а", "to": "б"}]),
     ('<think>подумаю [1]</think>Вот правки: []', []),
     ("[]", []),
+    ('[{"id": 1, "from": "а", "to": "б"}, {"id": 2, "from": "в", "to', [{"id": 1, "from": "а", "to": "б"}]),   # оборван
     ("Правок нет.", None),
     ('{"id": 1, "from": "а", "to": "б"}', None),
     ('[1, 2]', None),
-    ('[{"id": 1, "from": "а", "to": "б"}', None),
+    ('[{"id": 1, "from": "а", "to"', None),
 ])
 def test_answer_is_parsed_or_refused(answer, items):
     assert llm_fix.parse_answer(answer) == items
@@ -133,6 +134,26 @@ def test_russian_words_may_come_declined():
     assert result.texts == ["Передай это Матвею и Марии, пожалуйста.", "Купили два апельсина и ещё волнат взяли."]
     assert (stats["applied"], stats["rejected"]) == (3, 2)
     assert [f["term"] for f in result.fixes if f["status"] == "applied"] == ["Матвей", "Мария", "апельсин"]
+
+
+def test_right_word_in_a_case_form_is_not_flattened():
+    result, stats, _ = run(["Спросили у апельсина про цену и про апильсины тоже.", "Позвали Матвея и Марию на встречу."], [
+        {"id": 1, "from": "апельсина", "to": "апельсин"},              # слово написано верно, просто в падеже
+        {"id": 1, "from": "апильсины", "to": "апельсин"},              # ослышка: окончание остаётся
+        {"id": 2, "from": "Матвея", "to": "Матвей"},                   # имя в падеже — тоже верно
+        {"id": 2, "from": "Марию", "to": "Мария"},
+    ])
+    assert result.texts == ["Спросили у апельсина про цену и про апельсины тоже.", "Позвали Матвея и Марию на встречу."]
+    assert (stats["applied"], stats["rejected"]) == (1, 0)
+
+
+def test_echoed_word_is_not_counted_as_a_rejected_edit():
+    result, stats, _ = run(["Сегодня обсуждаем план работ.", "В пеликене логи лежат давно."], [
+        {"id": 1, "from": "план", "to": "план"},                        # модель повторила слово — правки нет
+        {"id": 2, "from": "пеликене", "to": "Pelican"},
+    ])
+    assert result.texts[1] == "В Pelican логи лежат давно."
+    assert (stats["applied"], stats["rejected"]) == (1, 0) and [f["from"] for f in result.fixes] == ["пеликене"]
 
 
 def test_sentence_start_keeps_its_capital_letter():

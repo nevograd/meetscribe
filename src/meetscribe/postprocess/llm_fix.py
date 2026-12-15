@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 from .. import replacements as repl
 from ..glossary import Glossary
 from ..util import nfc
-from .glossary_fix import similarity, sound_key
+from .glossary_fix import find_word as _find, heard_ending as _ending, similarity, sound_key
 
 MAX_FROM_WORDS = 4
 MAX_FROM_CHARS = 40
@@ -40,11 +40,13 @@ SYSTEM = """Ты проверяешь стенограмму рабочей вс
 записаны неверно. Верни только JSON-массив правок:
 [{"id": номер реплики, "from": "слово или слова из реплики, буква в букву", "to": "написание из глоссария"}]
 Правила:
-- "to" — только написание из глоссария, без изменений;
+- "to" — только написание из глоссария; русское слово или имя ставь в том падеже, который нужен в реплике;
 - "from" — не больше четырёх слов подряд, ровно так, как они стоят в реплике;
 - не исправляй грамматику, пунктуацию, обычные слова и то, что уже написано правильно;
 - сомневаешься — не правь;
 - править нечего — верни [].
+Пример. Глоссарий: Pelican, walnut. Реплика: [7] Выкатили в пеликен, а волнат подождёт, наверное.
+Ответ: [{"id": 7, "from": "пеликен", "to": "Pelican"}, {"id": 7, "from": "волнат", "to": "walnut"}]
 Ничего, кроме JSON, не пиши."""
 RETRY = "\n\nПрошлый ответ не был JSON-массивом. Ответь только JSON-массивом правок, без пояснений."
 
@@ -93,12 +95,20 @@ def parse_answer(text: str) -> list[dict] | None:
     """JSON-массив правок из ответа модели; None — ответ не разобрался."""
     text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).split("</think>")[-1]
     a, b = text.find("["), text.rfind("]")
-    if a < 0 or b <= a:
+    if a < 0:
         return None
     try:
-        data = json.loads(text[a:b + 1])
+        data = json.loads(text[a:b + 1]) if b > a else None
     except ValueError:
-        return None
+        data = None
+    if data is None:                                         # ответ оборвался на пределе длины: берём целые правки
+        cut = text.rfind("}")
+        if a < 0 or cut <= a:
+            return None
+        try:
+            data = json.loads(text[a:cut + 1] + "]")
+        except ValueError:
+            return None
     if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
         return None
     return data
@@ -154,10 +164,14 @@ def _score(heard: str, term: str) -> float:
     return best
 
 
-def _find(text: str, heard: str) -> list[tuple[int, int]]:
-    words = heard.split()
-    pattern = r"(?<!\w)" + r"[\s\-‐‑–—]+".join(re.escape(w) for w in words) + r"(?!\w)"
-    return [m.span() for m in re.finditer(pattern, text, flags=re.IGNORECASE)]
+_NOUN_ENDINGS = frozenset(("", "а", "я", "у", "ю", "е", "и", "ы", "о", "й", "ь", "ой", "ей", "ою", "ею", "ом", "ем",
+                           "ам", "ям", "ами", "ями", "ах", "ях", "ов", "ев"))
+
+
+def _case_form(heard: str, term: str) -> bool:
+    """Услышанное — это термин в какой-то падежной форме: «матвея» при «матвей», «марию» при «мария»."""
+    base = term[:-1] if term[-1] in "аяйьоеиыу" else term
+    return len(base) >= 3 and heard.startswith(base) and heard[len(base):] in _NOUN_ENDINGS
 
 
 def check(item: dict, own: set[int], texts: list[str], glossary: Glossary, min_score: float) -> dict:
@@ -174,6 +188,8 @@ def check(item: dict, own: set[int], texts: list[str], glossary: Glossary, min_s
         return {**rec, "note": "правка записана не по форме"}
     heard, to = nfc(" ".join(heard.split())), nfc(" ".join(to.split()))
     rec.update({"from": heard, "to": to})
+    if heard == to:
+        return {**rec, "status": "skip"}                     # модель повторила слово как есть — это не правка
     if len(heard.split()) > MAX_FROM_WORDS or len(heard) > MAX_FROM_CHARS:
         return {**rec, "note": "слишком длинный фрагмент"}
     target = _target(to, glossary)
@@ -183,8 +199,13 @@ def check(item: dict, own: set[int], texts: list[str], glossary: Glossary, min_s
     rec["term"] = term
     if repl.norm(heard) in {repl.norm(x) for x in glossary.exceptions}:
         return {**rec, "note": "слово в исключениях"}
-    if heard == new or heard == new[:1].upper() + new[1:]:
+    russian = bool(_CYR.search(repl.norm(term))) and not re.search(r"[A-Za-z]", term)
+    if russian and new == term and term[-1].lower() in repl._CONSONANTS and term[-1].lower() != "й":
+        new = term + _ending(heard, term)                    # «апильсина» -> «апельсина»: падеж остаётся как в реплике
+    if repl.norm(heard) == repl.norm(new):
         return {**rec, "status": "skip"}                     # уже написано правильно
+    if russian and repl.norm(new) == repl.norm(term) and _case_form(repl.norm(heard), repl.norm(term)):
+        return {**rec, "status": "skip"}                     # то же слово в падеже: начальной формой его не заменяем
     if not _find(texts[n - 1], heard):
         return {**rec, "note": "нет такого слова в реплике"}
     score = _score(heard, term)

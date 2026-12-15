@@ -319,6 +319,34 @@ def _same_word(word: str, term: str) -> bool:
     return word == term or (word.startswith(term) and word[len(term):] in repl.ENDINGS)
 
 
+def find_word(text: str, heard: str) -> list[tuple[int, int]]:
+    """Где в реплике стоит услышанное слово (или несколько слов подряд): места целых слов, без учёта регистра."""
+    words = heard.split()
+    pattern = r"(?<!\w)" + r"[\s\-‐‑–—]+".join(re.escape(w) for w in words) + r"(?!\w)"
+    return [m.span() for m in re.finditer(pattern, text, flags=re.IGNORECASE)]
+
+
+def heard_ending(heard: str, term: str) -> str:
+    """Падежное окончание услышанного слова, если без него оно заметно ближе к термину."""
+    key = sound_key(term)
+    low = repl.norm(heard)
+    best, ending = similarity(sound_key(low), key), ""
+    for e in repl.ENDINGS:
+        if low.endswith(e) and len(low) - len(e) >= MIN_STEM:
+            score = similarity(sound_key(low[:-len(e)]), key)
+            if score > best + 0.02:
+                best, ending = score, e
+    return ending
+
+
+def spell(term: str, heard: str) -> str:
+    """Как записать термин на месте услышанного: «апильсину» при термине «апельсин» -> «апельсину»,
+    «пеликену» при «Pelican» -> «Pelican» (латинице и цифрам окончание не возвращается)."""
+    russian = _cyrillic(term) and not _LATIN.search(term)
+    ending = heard_ending(heard, term) if russian and term[-1].lower() in repl._CONSONANTS else ""
+    return _cased(term, ending, heard)
+
+
 def _core(text: str) -> str:
     """Слово без знаков препинания по краям (у нескольких слов — по краям всей группы)."""
     return repl._EDGES.match(text).group(2)
