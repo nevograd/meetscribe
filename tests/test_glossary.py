@@ -1,0 +1,302 @@
+"""Глоссарий (glossary.yaml) и правка терминов в репликах: точные варианты, созвучие, вопросы, файлы рядом
+со стенограммой. Все слова выдуманы: рабочих терминов в тестах нет."""
+import json
+from dataclasses import replace
+
+import pytest
+
+from meetscribe import glossary as gloss
+from meetscribe import postprocess
+from meetscribe.cli import main
+from meetscribe.config import load_config
+from meetscribe.models import Word
+from meetscribe.pipeline import Pipeline
+from meetscribe.postprocess import glossary_fix as gf
+from meetscribe.util import read_json
+
+from test_pipeline_e2e import FakeAsr, FakeDiar, setup
+
+YAML = """\
+# свой комментарий
+terms:
+  - canonical: 8Wave
+    aliases: [эйт-вейв, эйтвэйв]
+  - canonical: Pelican            # без вариантов
+  - canonical: walnut
+  - canonical: lemon drop
+  - canonical: bonus_track
+  - canonical: UFO
+    aliases: [уфо]
+    fuzzy: false
+  - canonical: пост-релиз
+    aliases: [пасрелиз]
+people: [Матвей, Мария]
+exceptions: [манго]
+"""
+
+
+def fixer(**kw) -> gf.Fixer:
+    return gf.Fixer(gloss.loads(YAML), **kw)
+
+
+def fix(text: str, **kw):
+    new, fixes = fixer(**kw).fix(text)
+    return new, [(f["from"], f["to"], f["reason"], f["status"]) for f in fixes]
+
+
+# ---- файл глоссария --------------------------------------------------------------------------------------
+
+def test_glossary_file_is_read_with_all_parts():
+    g = gloss.loads(YAML)
+    assert g.canonicals() == ["8Wave", "Pelican", "walnut", "lemon drop", "bonus_track", "UFO", "пост-релиз"]
+    assert g.terms[0].aliases == ("эйт-вейв", "эйтвэйв") and g.terms[5].fuzzy is False and g.terms[1].fuzzy is True
+    assert g.people == ["Матвей", "Мария"] and g.exceptions == ["манго"]
+    assert g.stats() == {"terms": 7, "aliases": 4, "people": 2, "exceptions": 1}
+    assert g.rules()[0] == {"to": "8Wave", "from": ["эйт-вейв", "эйтвэйв"]}
+    assert g.allowed()["pelican"] == "Pelican" and g.allowed()["матвей"] == "Матвей"
+
+
+def test_glossary_values_stay_text():
+    g = gloss.loads("terms:\n  - canonical: NO\n    aliases: [88, 'да нет']\n  - 2024\npeople: [yes]\n")
+    assert g.canonicals() == ["NO", "2024"] and g.terms[0].aliases == ("88", "да нет") and g.people == ["yes"]
+
+
+@pytest.mark.parametrize("text, message", [
+    ("terms: [{canonical: A1, aliases: [бэ]}, {canonical: B1, aliases: [бэ]}]", "двух замен"),
+    ("terms: [{canonical: A1}, {canonical: a1}]", "дважды"),
+    ("terms: [{aliases: [x]}]", "canonical"),
+    ("terms: [{canonical: A1, alias: [x]}]", "неизвестные ключи"),
+    ("words: []", "неизвестные разделы"),
+    ("terms: [{canonical: A1, fuzzy: maybe}]", "true или false"),
+    ("terms:\n  - canonical: [A1\n", "строка"),
+    ("terms: [{canonical: A1, aliases: [б1]}, {canonical: б1, aliases: [в1]}]", "цепочкой"),
+])
+def test_glossary_errors_say_what_is_wrong(text, message):
+    with pytest.raises(gloss.GlossaryError, match=message):
+        gloss.loads(text)
+
+
+def test_glossary_roundtrip_and_tricky_values(tmp_path):
+    g = gloss.loads('terms:\n  - canonical: "direction: north"\n    aliases: [дирекшн норс]\n'
+                    '  - canonical: "a #b"\npeople: ["Анна-Мария"]\n')
+    p = tmp_path / "glossary.yaml"
+    gloss.write(p, g)
+    back = gloss.read(p)
+    assert (back.terms, back.people, back.exceptions) == (g.terms, g.people, g.exceptions)
+    assert '"direction: north"' in p.read_text(encoding="utf-8")
+
+
+def test_add_alias_keeps_the_owners_lines_and_comments(tmp_path):
+    p = tmp_path / "glossary.yaml"
+    p.write_text(YAML, encoding="utf-8")
+    gloss.add_alias(p, "Pelican", "пеликен")                  # у термина вариантов не было
+    gloss.add_alias(p, "8wave", "эйтвейф")                    # регистр термина не важен; список в одну строку
+    gloss.add_alias(p, "Mango", "мэнго")                      # нового термина ещё нет
+    gloss.add_alias(p, "Mango", "мэнго")                      # повтор ничего не меняет
+    text = p.read_text(encoding="utf-8")
+    assert "# свой комментарий" in text and "# без вариантов" in text
+    assert "aliases: [эйт-вейв, эйтвэйв, эйтвейф]" in text and text.count("мэнго") == 1
+    g = gloss.read(p)
+    assert g.terms[1] == gloss.Term("Pelican", ("пеликен",)) and g.terms[-1] == gloss.Term("Mango", ("мэнго",))
+    assert g.people == ["Матвей", "Мария"]
+    gloss.add_exception(p, "пеликан")
+    assert gloss.read(p).exceptions == ["манго", "пеликан"] and "# свой комментарий" in p.read_text(encoding="utf-8")
+    with pytest.raises(gloss.GlossaryError, match="двух замен"):
+        gloss.add_alias(p, "walnut", "пеликен")               # вариант уже занят другим термином
+    assert gloss.read(p).terms[2] == gloss.Term("walnut")     # после отказа файл не изменился
+
+
+def test_add_alias_to_a_file_written_in_another_style(tmp_path):
+    p = tmp_path / "glossary.yaml"
+    p.write_text("terms:\n- canonical: Pelican\n  aliases:\n  - пеликен\n- canonical: walnut\n", encoding="utf-8")
+    gloss.add_alias(p, "Pelican", "пиликэн")                  # варианты столбиком
+    assert gloss.read(p).terms[0].aliases == ("пеликен", "пиликэн")
+    gloss.add_alias(p, "Mango", "мэнго")
+    g = gloss.read(p)
+    assert g.canonicals() == ["Pelican", "walnut", "Mango"] and g.terms[2].aliases == ("мэнго",)
+
+
+def test_glossary_comes_from_old_settings_until_the_file_exists(cfg, tmp_path):
+    old = replace(cfg, asr=replace(cfg.asr, glossary=["Mango", "pelican"],
+                                   replacements=[{"to": "Pelican", "from": ["пеликен"]}]))
+    g = gloss.load(old)
+    assert g.source == "настройки" and g.canonicals() == ["Pelican", "Mango"] and g.terms[0].aliases == ("пеликен",)
+    old.glossary_path.parent.mkdir(parents=True, exist_ok=True)
+    old.glossary_path.write_text("terms:\n  - canonical: walnut\n", encoding="utf-8")
+    assert gloss.load(old).canonicals() == ["walnut"]         # файл есть — старые настройки не читаются
+
+
+def test_glossary_commands(cfg, tmp_path, capsys):
+    conf = tmp_path / "config.toml"
+    conf.write_text(conf.read_text(encoding="utf-8") + '[asr]\nglossary = ["Mango"]\n'
+                    'replacements = [{ to = "Pelican", from = ["пеликен"] }]\n', encoding="utf-8")
+    c = ["--config", str(conf)]
+    assert main(c + ["glossary", "show", "--json"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["exists"] is False and info["terms"] == 2 and info["ok"] is True
+    assert main(c + ["glossary", "init"]) == 0
+    path = load_config(conf).glossary_path
+    assert path.exists() and gloss.read(path).canonicals() == ["Pelican", "Mango"]
+    assert main(c + ["glossary", "init"]) == 1                # второй раз — отказ, файл цел
+    capsys.readouterr()
+    assert main(c + ["glossary", "add", "--term", "Mango", "--alias", "мэнго", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["aliases"] == 2
+    assert main(c + ["glossary", "add", "--exception", "пеликан"]) == 0
+    assert gloss.read(path).exceptions == ["пеликан"]
+    path.write_text("terms: [{canonical: A1}, {canonical: a1}]", encoding="utf-8")
+    capsys.readouterr()
+    assert main(c + ["glossary", "check"]) == 1 and "дважды" in capsys.readouterr().err
+
+
+# ---- правка реплик ---------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("heard, written", [
+    ("Смотрим в пеликене логи.", "Смотрим в Pelican логи."),              # созвучие, окончание отброшено
+    ("Пиликэн упал, а волнат жив.", "Pelican упал, а walnut жив."),
+    ("Нужен лемон дроп по таблице.", "Нужен lemon drop по таблице."),    # термин из двух слов
+    ("В поле бонус трек пусто.", "В поле bonus_track пусто."),
+    ("Про эйт вейва и про пасрелиз.", "Про 8Wave и про пост-релиз."),     # точные варианты
+    ("Перенесём на пострелиз.", "Перенесём на пост-релиз."),              # слитно вместо дефиса
+    ("Сходил в pelican и в ufo.", "Сходил в Pelican и в UFO."),           # то же слово другим регистром
+    ("(Пеликена), говорю.", "(Pelican), говорю."),                        # знаки вокруг слова остаются
+])
+def test_terms_are_fixed(heard, written):
+    assert fix(heard)[0] == written
+
+
+@pytest.mark.parametrize("text", [
+    "Обычная фраза без терминов, просто слова.",
+    "Это манго, не трогаем.",                                 # слово в исключениях
+    "Pelican и 8Wave уже написаны верно.",
+    "Матвей и Мария придут в пост-релиз.",
+    "Уфолог рассказал про уфологию.",                         # короткий термин по созвучию не ищется
+])
+def test_ordinary_words_are_left_alone(text):
+    assert fix(text) == (text, [])
+
+
+def test_similar_ordinary_word_is_not_replaced():
+    text = "Полковник пришёл в великом волнении."             # «волнении» и walnut похожи на слух, но не настолько
+    new, fixes = fix(text)
+    assert new == text and all(status != "applied" for _, _, _, status in fixes)
+
+
+def test_fix_records_say_what_and_why():
+    new, fixes = fixer().fix("В пеликене и в эйт вейве, pelican.")
+    assert new == "В Pelican и в 8Wave, Pelican."
+    by = {f["from"]: f for f in fixes}
+    assert by["пеликене"]["reason"] == "fuzzy" and 0.84 <= by["пеликене"]["score"] < 1
+    assert by["эйт вейве"] == {**by["эйт вейве"], "to": "8Wave", "term": "8Wave", "reason": "alias", "score": 1.0}
+    assert by["pelican"]["reason"] == "case"
+    for f in fixes:                                           # место правки в новом тексте
+        a, b = f["_span"]
+        assert new[a:b] == f["to"]
+
+
+def test_uncertain_word_becomes_a_question_not_a_fix():
+    text = "Позвали пеликанщика на встречу."
+    new, fixes = fixer(threshold=0.95, ask=0.5).fix(text)
+    assert new == text and len(fixes) == 1
+    q = fixes[0]
+    assert q["status"] == "ask" and q["from"] == "пеликанщика" and q["to"] is None
+    assert q["suggestions"][0]["term"] == "Pelican" and 0.5 <= q["score"] < 0.95
+    assert text[q["_span"][0]:q["_span"][1]] == "пеликанщика"
+    assert fixer(threshold=1.0).fix("В пеликене логи.")[0] == "В пеликене логи."      # 1 — только точные варианты
+
+
+def test_word_times_come_from_recognition():
+    words = [Word(10.0, 10.3, "В"), Word(10.4, 11.0, "пеликене", 0.42), Word(11.1, 11.5, "логи.")]
+    utt = {"start": 10.0, "end": 11.5, "text": "В пеликене логи.", "track": "system"}
+    texts, fixes = gf.apply([utt], gloss.loads(YAML), words=[words])
+    assert texts == ["В Pelican логи."]
+    f = fixes[0]
+    assert (f["utterance"], f["time"], f["end"], f["exact_time"], f["track"], f["prob"]) == (1, 10.4, 11.0, True, "system", 0.42)
+    _, rough = gf.apply([utt], gloss.loads(YAML))             # слов нет (старая стенограмма) — время реплики
+    assert (rough[0]["time"], rough[0]["end"], rough[0]["exact_time"]) == (10.0, 11.5, False) and "prob" not in rough[0]
+
+
+# ---- конвейер: файлы рядом со стенограммой ---------------------------------------------------------------
+
+class TermAsr(FakeAsr):
+    def transcribe(self, wav, glossary, language):
+        self.hints = glossary
+        if "mic" in wav.name:
+            return [Word(0.5, 1.0, "Спросим"), Word(1.1, 1.6, "у"), Word(1.7, 2.1, "пеликена.")]
+        return [Word(2.0, 2.4, "Волнат"), Word(2.5, 3.0, "ждёт"), Word(5.0, 5.3, "от"), Word(5.4, 5.8, "эйт"),
+                Word(5.9, 6.3, "вейва"), Word(6.4, 6.6, "ответ.")]
+
+
+def with_glossary(cfg, text=YAML):
+    cfg.glossary_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg.glossary_path.write_text(text, encoding="utf-8")
+    return cfg
+
+
+def test_pipeline_fixes_terms_and_keeps_the_raw_text(cfg):
+    sd = setup(with_glossary(cfg))
+    asr = TermAsr()
+    meeting = Pipeline(cfg, asr=asr, diarizer=FakeDiar(), log=lambda s: None).process(sd)
+    assert [u["text"] for u in meeting["utterances"]] == ["Спросим у Pelican.", "Walnut ждёт", "от 8Wave ответ."]
+    assert asr.hints == ["8Wave", "Pelican", "walnut", "lemon drop", "bonus_track", "UFO", "пост-релиз"]
+    assert meeting["notes"] == ["замены по словарю: 8Wave — 1 (эйт вейва)",
+                                "заменено по созвучию с глоссарием: Pelican — 1 (пеликена); walnut — 1 (волнат)"]
+    name = sd.name
+    txt, raw = (sd / f"{name}.txt").read_text(encoding="utf-8"), (sd / f"{name}.raw.txt").read_text(encoding="utf-8")
+    assert "Спросим у Pelican." in txt and "Спросим у пеликена." in raw and "от эйт вейва ответ." in raw
+    assert txt.splitlines()[:5] == raw.splitlines()[:5]       # шапка и формат строк те же
+    assert [line.split("] ")[0] for line in txt.splitlines()[6:]] == [line.split("] ")[0] for line in raw.splitlines()[6:]]
+    data = read_json(sd / f"{name}.fixes.json")
+    assert data["version"] == 1 and data["counts"] == {"applied": 3, "ask": 0, "rejected": 0}
+    assert data["glossary"] == {"source": "glossary.yaml", "terms": 7, "aliases": 4, "people": 2, "exceptions": 1}
+    first = data["fixes"][0]
+    assert first == {"from": "пеликена", "to": "Pelican", "term": "Pelican", "reason": "fuzzy", "score": first["score"],
+                     "status": "applied", "utterance": 1, "track": "mic", "time": 1.7, "end": 2.1, "exact_time": True}
+    assert set(meeting) == {"version", "session", "app", "started_at", "processed_at", "duration_s", "language",
+                            "asr", "notes", "speakers", "utterances"}          # формат meeting.json не менялся
+    assert not any(k.startswith("_") for f in data["fixes"] for k in f)
+
+    off = replace(cfg, postprocess=replace(cfg.postprocess, glossary_enabled=False))
+    plain = Pipeline(off, asr=TermAsr(), diarizer=FakeDiar(), log=lambda s: None).process(sd, force=True)
+    assert plain["utterances"][0]["text"] == "Спросим у пеликена." and plain["notes"] == []
+    assert not (sd / f"{name}.raw.txt").exists() and not (sd / f"{name}.fixes.json").exists()   # от прошлого прогона не осталось
+
+
+def test_failed_postprocessing_leaves_the_transcript_as_recognised(cfg, monkeypatch):
+    sd = setup(with_glossary(cfg))
+
+    def boom(*a, **kw):
+        raise RuntimeError("сломалось")
+
+    monkeypatch.setattr(postprocess, "run", boom)
+    meeting = Pipeline(cfg, asr=TermAsr(), diarizer=FakeDiar(), log=lambda s: None).process(sd)
+    assert meeting["utterances"][0]["text"] == "Спросим у пеликена."
+    assert meeting["notes"] == ["правка терминов не выполнена, текст оставлен как распознан: RuntimeError: сломалось"]
+    assert (sd / f"{sd.name}.txt").exists() and not (sd / f"{sd.name}.fixes.json").exists()
+    assert read_json(sd / "status.json")["state"] == "done"
+
+
+def test_broken_glossary_file_does_not_cost_the_transcript(cfg):
+    sd = setup(with_glossary(cfg, "terms: [{canonical: A1}, {canonical: a1}]"))
+    meeting = Pipeline(cfg, asr=TermAsr(), diarizer=FakeDiar(), log=lambda s: None).process(sd)
+    assert meeting["utterances"][0]["text"] == "Спросим у пеликена."
+    assert len(meeting["notes"]) == 1 and meeting["notes"][0].startswith("глоссарий не применён, в нём ошибка: glossary.yaml:")
+
+
+def test_glossary_apply_on_a_ready_transcript(cfg, tmp_path, capsys):
+    sd = setup(cfg)
+    Pipeline(cfg, asr=TermAsr(), diarizer=FakeDiar(), log=lambda s: None).process(sd)       # глоссария ещё нет
+    name = sd.name
+    assert "пеликена" in (sd / f"{name}.txt").read_text(encoding="utf-8") and not (sd / f"{name}.raw.txt").exists()
+    with_glossary(cfg)
+    c = ["--config", str(tmp_path / "config.toml")]
+    assert main(c + ["glossary", "apply", name, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"session": name, "dry_run": True, "applied": 3, "ask": 0, "rejected": 0}
+    assert "пеликена" in (sd / f"{name}.txt").read_text(encoding="utf-8")
+    assert main(c + ["glossary", "apply", name]) == 0
+    capsys.readouterr()
+    assert "Спросим у Pelican." in (sd / f"{name}.txt").read_text(encoding="utf-8")
+    assert "Спросим у пеликена." in (sd / f"{name}.raw.txt").read_text(encoding="utf-8")
+    assert read_json(sd / f"{name}.json")["utterances"][0]["text"] == "Спросим у Pelican."
+    assert len(read_json(sd / f"{name}.fixes.json")["fixes"]) == 3
+    assert main(c + ["glossary", "apply", name]) == 0         # второй раз править нечего, записи не множатся
+    assert len(read_json(sd / f"{name}.fixes.json")["fixes"]) == 3

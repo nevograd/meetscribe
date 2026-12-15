@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
-from . import modelstore
+from . import modelstore, postprocess
 from .config import Config
 from .pipeline import Pipeline
 from .render import render_txt
@@ -59,6 +59,9 @@ def run(cfg: Config, session_dir: Path, model_ids: list[str] | None = None, log:
                 meeting, _, _ = pipe.build(session_dir, work, lambda m, p, mid=mid: log(f"{mid}: {m}"),
                                            diar_cache=diar_cache, stats=stats)
                 diarizer = diarizer or pipe._diarizer     # загруженную диаризацию не грузим второй раз
+                # правка терминов по глоссарию — как в обычной обработке, но без прохода языковой модели
+                fixed = pipe.postprocess(meeting, llm=False)
+                stats["replacements"] = postprocess.replaced(fixed.fixes) if fixed else {}
                 write_json_atomic(out / f"{mid}.json", meeting)
                 txt = out / f"{mid}.txt"
                 write_text_atomic(txt, render_txt(meeting, cfg.speakers.min_person_speech_s))

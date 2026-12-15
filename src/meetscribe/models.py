@@ -1,7 +1,7 @@
 """Базовые структуры данных. Только стандартная библиотека."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -26,6 +26,8 @@ class Utterance:
     speaker: str   # ключ спикера: "SELF" или метка кластера ("SPEAKER_00")
     text: str
     track: str     # "mic" | "system"
+    # слова реплики со временем и уверенностью модели; только в памяти, в meeting.json не пишутся
+    words: list | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict:
         return {

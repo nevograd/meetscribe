@@ -72,9 +72,10 @@ def build_utterances(
     """Группирует слова в реплики: смена спикера, пауза > gap_s или слишком длинный монолог."""
     utts: list[Utterance] = []
     for spk, words in _groups(labeled, gap_s, max_len_s):
-        text = " ".join(w.text.strip() for w in words if w.text.strip()).strip()
+        said = [w for w in words if w.text.strip()]
+        text = " ".join(w.text.strip() for w in said).strip()
         if text:
-            utts.append(Utterance(words[0].start, words[-1].end, spk, text, track))
+            utts.append(Utterance(words[0].start, words[-1].end, spk, text, track, said))
     return utts
 
 

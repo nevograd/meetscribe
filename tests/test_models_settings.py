@@ -114,8 +114,8 @@ def test_glossary_edit_on_real_config_changes_only_glossary(tmp_path):
     new = load_config(p)
     assert new.asr.glossary == old.asr.glossary + ["Новый термин"]
     assert new.asr.hallucination_patterns == old.asr.hallucination_patterns and new.apps == old.apps
-    kept = [line for line in before.splitlines() if "glossary" not in line and line in after.splitlines()]
-    assert len(kept) >= len(before.splitlines()) - 3            # изменились только строки массива терминов
+    changed = [line for line in before.splitlines() if line not in after.splitlines()]
+    assert changed == []                                        # термины ушли в личный файл, общий не тронут
     assert [l for l in before.splitlines() if l.lstrip().startswith("#")] == \
            [l for l in after.splitlines() if l.lstrip().startswith("#")]
 

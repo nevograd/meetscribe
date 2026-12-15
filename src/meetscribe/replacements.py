@@ -62,7 +62,7 @@ def _clean(value, what: str) -> str:
     return text
 
 
-def normalize(value) -> list[dict]:
+def normalize(value, max_rules: int = MAX_RULES) -> list[dict]:
     """Проверяет словарь замен и приводит его к виду [{"to": "8Wave", "from": ["эйт-вейв", "эйтвэйв"]}, ...].
 
     Замены с одинаковым правильным написанием сливаются. ReplacementError — если словарь противоречив:
@@ -104,8 +104,8 @@ def normalize(value) -> list[dict]:
             raise ReplacementError(f"у замены «{rule['to']}» нет ни одного варианта")
         if len(rule["from"]) > MAX_VARIANTS:
             raise ReplacementError(f"у замены «{rule['to']}» {len(rule['from'])} вариантов, а можно не больше {MAX_VARIANTS}")
-    if len(out) > MAX_RULES:
-        raise ReplacementError(f"замен {len(out)}, а можно не больше {MAX_RULES}")
+    if len(out) > max_rules:
+        raise ReplacementError(f"замен {len(out)}, а можно не больше {max_rules}")
     owner: dict[tuple, str] = {}
     for to, seen in keys.items():
         for toks in seen:
@@ -152,8 +152,8 @@ class Rules:
         return bool(self.single or self.multi)
 
 
-def compile_rules(value) -> Rules:
-    return Rules(normalize(value))
+def compile_rules(value, max_rules: int = MAX_RULES) -> Rules:
+    return Rules(normalize(value, max_rules))
 
 
 def _ending(token: str, stem: str, allowed: bool) -> str | None:

@@ -2440,6 +2440,7 @@ name = "meetscribe"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "pyyaml" },
     { name = "tomli", marker = "python_full_version < '3.11'" },
 ]
 
@@ -2484,6 +2485,7 @@ requires-dist = [
     { name = "pyannote-audio", marker = "extra == 'diar'", specifier = ">=4.0" },
     { name = "pyobjc-framework-quartz", marker = "sys_platform == 'darwin' and extra == 'mac'", specifier = ">=10" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
+    { name = "pyyaml", specifier = ">=6" },
     { name = "soundfile", marker = "extra == 'diar'" },
     { name = "tomli", marker = "python_full_version < '3.11'" },
     { name = "torch", marker = "extra == 'diar'" },

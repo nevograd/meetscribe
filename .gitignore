@@ -26,6 +26,15 @@ speakers.json
 *.m4a
 *.flac
 
+# рабочие данные для бенчмарка терминов (запись, стенограмма, эталон) и отчёты по ним — там текст встреч;
+# личный глоссарий лежит рядом с базой голосов, вне репозитория (в git — только glossary.example.yaml)
+tests/fixtures/
+bench/
+glossary.yaml
+glossary.yaml.bak
+*.raw.txt
+*.fixes.json
+
 # секреты
 .env
 .env.*

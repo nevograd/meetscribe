@@ -563,6 +563,115 @@ def cmd_bakeoff(cfg: Config, args) -> int:
     return 0
 
 
+def _glossary_info(cfg: Config) -> dict:
+    """Состояние глоссария для окна настроек и для `glossary show`."""
+    from . import glossary as gloss
+    path = cfg.glossary_path
+    info = {"path": str(path), "exists": path.exists(), "ok": True, "error": None,
+            "enabled": cfg.postprocess.glossary_enabled}
+    try:
+        g = gloss.load(cfg)
+        info.update(source=g.source, **g.stats())
+    except gloss.GlossaryError as e:
+        info.update(ok=False, error=str(e), source=str(path), terms=0, aliases=0, people=0, exceptions=0)
+    return info
+
+
+def cmd_glossary(cfg: Config, args) -> int:
+    """Глоссарий: показать, проверить, создать, дописать вариант, применить к готовой стенограмме."""
+    from . import glossary as gloss
+    from .util import nfc
+    path = cfg.glossary_path
+    if args.action in ("show", "check"):
+        info = _glossary_info(cfg)
+        if args.json:
+            print(json.dumps(info, ensure_ascii=False))
+        elif not info["ok"]:
+            print(f"ошибка в глоссарии: {info['error']}", file=sys.stderr)
+        else:
+            where = info["path"] if info["exists"] else f"файла {info['path']} ещё нет — глоссарий собран из старых настроек"
+            print(f"{where}\nтерминов: {info['terms']}, вариантов: {info['aliases']}, имён: {info['people']}, "
+                  f"исключений: {info['exceptions']}")
+        return 0 if info["ok"] else 1
+    if args.action == "init":
+        if path.exists() and not args.force:
+            print(f"глоссарий уже есть: {path} (заменить — с ключом --force)", file=sys.stderr)
+            return 1
+        try:
+            g = gloss.from_settings(cfg.asr.glossary, cfg.asr.replacements)
+            if path.exists():
+                gloss._backup(path)
+            gloss.write(path, g)
+        except (gloss.GlossaryError, ValueError, OSError) as e:
+            print(f"ошибка: {e}", file=sys.stderr)
+            return 1
+        print(json.dumps(_glossary_info(cfg), ensure_ascii=False) if args.json else
+              f"создан {path}: терминов {len(g.terms)} (перенесены из настроек)")
+        return 0
+    if args.action == "add":
+        try:
+            if args.exception:
+                gloss.add_exception(path, nfc(args.exception))
+            elif args.term and args.alias:
+                gloss.add_alias(path, nfc(args.term), nfc(args.alias))
+            elif args.term:
+                gloss.add_alias(path, nfc(args.term), nfc(args.term))      # новый термин без вариантов
+            else:
+                print("нужно --term <как писать> [--alias <как слышится>] или --exception <слово>", file=sys.stderr)
+                return 2
+        except (gloss.GlossaryError, OSError) as e:
+            print(f"ошибка: {e}", file=sys.stderr)
+            return 1
+        print(json.dumps(_glossary_info(cfg), ensure_ascii=False) if args.json else f"записано в {path}")
+        return 0
+    return _glossary_apply(cfg, args)
+
+
+def _glossary_apply(cfg: Config, args) -> int:
+    """Применить глоссарий к готовой стенограмме без нового распознавания."""
+    from . import postprocess
+    from .pipeline import Pipeline
+    from .render import render_txt
+    from .status import busy_reason
+    from .util import read_json, write_json_atomic, write_text_atomic
+    if not args.session:
+        print("нужно имя встречи", file=sys.stderr)
+        return 2
+    sd = _session_dir(cfg, args.session)
+    name = sd.name
+    meeting = read_json(sd / f"{name}.json")
+    if not meeting:
+        print(f"у встречи {name} нет стенограммы", file=sys.stderr)
+        return 1
+    busy = busy_reason(sd)
+    if busy:
+        print(f"{busy} — применить глоссарий можно, когда закончится", file=sys.stderr)
+        return 1
+    thr = cfg.speakers.min_person_speech_s
+    before = render_txt(meeting, thr)
+    pipe = Pipeline(cfg, log=lambda m: print(m, file=sys.stderr))
+    notes = len(meeting.get("notes", []))
+    meeting.setdefault("notes", [])
+    result = pipe.postprocess(meeting, llm=args.llm)
+    if result is None:
+        print("; ".join(meeting["notes"][notes:]) or "глоссарий пуст или правка выключена в настройках", file=sys.stderr)
+        return 1
+    counts = {s: result.count(s) for s in ("applied", "ask", "rejected")}
+    if args.dry_run:
+        print(json.dumps({"session": name, "dry_run": True, **counts}, ensure_ascii=False))
+        return 0
+    if result.fixes:
+        old = postprocess.load_fixes(sd)["fixes"]
+        if not postprocess.raw_path(sd).exists():
+            write_text_atomic(postprocess.raw_path(sd), before)       # текст до самых первых правок
+        result.fixes = old + result.fixes
+        postprocess.save_fixes(sd, result)
+        write_json_atomic(sd / f"{name}.json", meeting)
+        write_text_atomic(sd / f"{name}.txt", render_txt(meeting, thr))
+    print(json.dumps({"session": name, "dry_run": False, **counts}, ensure_ascii=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="meetscribe", description=__doc__)
     ap.add_argument("--config", help="путь к config.toml")
@@ -677,6 +786,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", default="bakeoff")
     p.set_defaults(fn=cmd_bakeoff)
 
+    p = sub.add_parser("glossary", help="глоссарий терминов: показать, проверить, создать, применить к стенограмме")
+    p.add_argument("action", choices=["show", "check", "init", "add", "apply"])
+    p.add_argument("session", nargs="?", help="для apply: встреча (имя или путь)")
+    p.add_argument("--term", help="для add: как писать")
+    p.add_argument("--alias", help="для add: как это слово распознаётся на слух")
+    p.add_argument("--exception", help="для add: обычное слово, которое заменять нельзя")
+    p.add_argument("--llm", action="store_true", help="для apply: ещё и проход языковой модели")
+    p.add_argument("--dry-run", action="store_true", help="для apply: только посчитать правки")
+    p.add_argument("--force", action="store_true", help="для init: заменить существующий файл (прежний — в .bak)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_glossary)
     args = ap.parse_args(argv)
     if args.config:
         # Дочерние процессы (обработка сессии) должны читать тот же конфиг, что и демон.

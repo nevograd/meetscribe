@@ -220,7 +220,7 @@ def test_broken_dictionary_in_config_does_not_cost_the_transcript(cfg):
     broken = [{"to": "апельсин", "from": ["апельсын"]}, {"to": "продавец", "from": ["апельсин"]}]    # цепочка, правка руками
     meeting = Pipeline(_with_rules(cfg, broken), asr=TermAsr(), diarizer=FakeDiar(), log=lambda s: None).process(sd)
     assert meeting["utterances"][1]["text"] == "Апельсын ждёт"
-    assert len(meeting["notes"]) == 1 and meeting["notes"][0].startswith("словарь замен не применён")
+    assert len(meeting["notes"]) == 1 and meeting["notes"][0].startswith("глоссарий не применён")
 
 
 def test_compare_applies_dictionary_to_every_model(cfg):

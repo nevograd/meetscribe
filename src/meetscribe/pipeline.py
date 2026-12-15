@@ -9,8 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import audio, minutes
-from . import replacements as repl
+from . import audio, minutes, postprocess
+from . import glossary as gloss
 from .config import Config
 from .merge import (absorb_low_speech, assign_words_to_speakers, build_utterances, dedupe_bleed,
                     drop_hallucinations, merge_tracks)
@@ -44,6 +44,20 @@ class Pipeline:
         self._asr = asr
         self._diarizer = diarizer
         self.log = log
+        self._glossary: gloss.Glossary | None = None
+        self.glossary_error: str | None = None
+        self.last_words: list | None = None       # слова реплик последней собранной встречи (для постобработки)
+
+    @property
+    def glossary(self) -> gloss.Glossary:
+        """Глоссарий этого Mac. Ошибка в файле — не повод остаться без стенограммы: тогда он пустой."""
+        if self._glossary is None:
+            try:
+                self._glossary = gloss.load(self.cfg)
+            except gloss.GlossaryError as e:
+                self._glossary = gloss.Glossary()
+                self.glossary_error = str(e)
+        return self._glossary
 
     @property
     def asr(self):
@@ -120,6 +134,11 @@ class Pipeline:
         name = session_dir.name
         meeting, spk_data, raw = self.build(session_dir, work, lambda m, p: self._step(session_dir, m, p))
 
+        # Текст до правок сохраняется отдельно; если правка терминов упадёт, стенограмма останется как распознана.
+        raw_txt = render_txt(meeting, cfg.speakers.min_person_speech_s)
+        self._step(session_dir, "правлю термины по глоссарию", 0.9)
+        result = self.postprocess(meeting, step=lambda m, p: self._step(session_dir, m, p))
+
         self._step(session_dir, "свожу mp3 и стенограмму", 0.95)
         mp3 = session_dir / f"{name}.mp3"
         try:
@@ -129,10 +148,60 @@ class Pipeline:
         write_json_atomic(session_dir / "speakers.json", spk_data)
         write_json_atomic(session_dir / f"{name}.json", meeting)
         write_text_atomic(session_dir / f"{name}.txt", render_txt(meeting, cfg.speakers.min_person_speech_s))
+        if result is not None and result.fixes:
+            write_text_atomic(postprocess.raw_path(session_dir), raw_txt)
+            postprocess.save_fixes(session_dir, result)
+        else:                                       # остались от прошлой обработки — к этой они не относятся
+            postprocess.raw_path(session_dir).unlink(missing_ok=True)
+            postprocess.fixes_path(session_dir).unlink(missing_ok=True)
         if cfg.output.delete_raw and mp3.exists():
             for p in raw.values():
                 p.unlink(missing_ok=True)
         return meeting
+
+    def postprocess(self, meeting: dict, llm: bool = True,
+                    step: Callable[[str, float], None] | None = None) -> "postprocess.Result | None":
+        """Правит термины в репликах встречи (на месте) и дописывает заметки. Ничего не пишет на диск.
+
+        Любая ошибка здесь оставляет текст как распознан: в заметках встречи будет причина.
+        """
+        cfg = self.cfg
+        if not (cfg.postprocess.glossary_enabled or cfg.postprocess.llm.enabled):
+            return None
+        try:
+            glossary = self.glossary
+            if self.glossary_error:
+                meeting["notes"].append(f"глоссарий не применён, в нём ошибка: {self.glossary_error}")
+                self.log(meeting["notes"][-1])
+                return None
+            if not glossary:
+                return None
+            words = self.last_words if self.last_words and len(self.last_words) == len(meeting["utterances"]) else None
+            result = postprocess.run(meeting, cfg, glossary, words=words, llm=llm, step=step, log=self.log,
+                                     before_llm=self._release_models)
+        except Exception as e:  # noqa: BLE001
+            meeting["notes"].append(f"правка терминов не выполнена, текст оставлен как распознан: {type(e).__name__}: {e}")
+            self.log(meeting["notes"][-1])
+            return None
+        for u, text in zip(meeting["utterances"], result.texts):
+            u["text"] = text
+        meeting["notes"] += result.notes
+        return result
+
+    def _release_models(self) -> None:
+        """Перед языковой моделью освобождает память от моделей распознавания и диаризации (на Mac с 16 ГБ всё
+        вместе не помещается)."""
+        import gc
+        import sys
+
+        self._asr = self._diarizer = None
+        gc.collect()
+        torch = sys.modules.get("torch")
+        try:
+            if torch is not None and torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
 
     def build(self, session_dir: Path, work: Path, step: Callable[[str, float], None] = lambda m, p: None,
               diar_cache: dict | None = None, stats: dict | None = None) -> tuple[dict, dict, dict[str, Path]]:
@@ -151,14 +220,9 @@ class Pipeline:
         self._ensure_model(step)
 
         words_by_track, notes = {}, []
-        # Словарь замен действует на слова любой модели сразу после распознавания (до склейки в реплики).
-        rules, replaced = None, {}
-        if cfg.asr.replacements:
-            try:
-                rules = repl.compile_rules(cfg.asr.replacements)
-            except repl.ReplacementError as e:       # опечатка в config.toml — не повод остаться без стенограммы
-                notes.append(f"словарь замен не применён, в config.toml ошибка: {e}")
-                self.log(notes[-1])
+        # Термины из глоссария — подсказка модели (её понимает только Whisper). Правка слов по глоссарию идёт
+        # позже, по готовым репликам (Pipeline.postprocess).
+        hints = self.glossary.canonicals()
         for track, path in raw.items():
             vol = audio.max_volume_db(path)
             if vol < cfg.asr.min_track_db:
@@ -170,19 +234,12 @@ class Pipeline:
                 audio.to_asr_wav(path, wav16)
             step(f"распознаю {track}", 0.05 if track == "mic" else 0.35)
             t0 = time.monotonic()
-            words = self.asr.transcribe(wav16, cfg.asr.glossary, cfg.asr.language)
+            words = self.asr.transcribe(wav16, hints, cfg.asr.language)
             if stats is not None:
                 stats["asr_s"] = stats.get("asr_s", 0.0) + time.monotonic() - t0
                 stats["asr_audio_s"] = stats.get("asr_audio_s", 0.0) + audio.duration_s(wav16)
                 stats.setdefault("words", {})[track] = len(words)
-            if rules:
-                words, found = repl.apply(words, rules)
-                repl.merge_hits(replaced, found)
             words_by_track[track] = (wav16, words)
-        if replaced:
-            notes.append(repl.describe(replaced))
-        if stats is not None:
-            stats["replacements"] = {to: dict(forms) for to, forms in sorted(replaced.items())}
 
         gap = cfg.output.utterance_gap_s
         speakers: dict[str, dict] = {}
@@ -238,6 +295,7 @@ class Pipeline:
 
         utts = merge_tracks(mic_utts, sys_utts)
         utts = drop_hallucinations(utts, cfg.asr.hallucination_patterns)
+        self.last_words = [u.words for u in utts]
         present = {u.speaker for u in utts}
         speakers = {k: v for k, v in speakers.items() if k in present}
         spk_data = {k: v for k, v in spk_data.items() if k in present}

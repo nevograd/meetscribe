@@ -16,6 +16,8 @@ except ModuleNotFoundError:  # Python 3.10
 class PathsCfg:
     recordings: str = "../recordings"
     voices: str = "../voices/voices.json"
+    # глоссарий — термины, варианты «как слышится», имена (glossary.py); личный, лежит рядом с базой голосов
+    glossary: str = "../voices/glossary.yaml"
 
 
 @dataclass
@@ -142,6 +144,31 @@ class SummaryCfg:
 
 
 @dataclass
+class LlmFixCfg:
+    """Проход локальной языковой модели по готовой стенограмме: она возвращает только список правок
+    «слово -> термин из глоссария» (postprocess/llm_fix.py). Таблица [postprocess.llm]."""
+    enabled: bool = False
+    backend: str = "mlx"              # mlx — модель на этом Mac (mlx-lm); server — локальный сервер на этом же Mac
+    model: str = ""                   # пусто — модель, которой пишутся итоги (modelstore.SUMMARY_MODEL)
+    base_url: str = "http://127.0.0.1:11434/v1"   # для backend = "server"; адрес — только этого Mac
+    block_s: float = 300.0            # реплики отдаются модели блоками примерно такой длины, секунд
+    overlap: int = 3                  # сколько реплик предыдущего блока показывается для контекста
+    min_words: int = 4                # реплики короче в модель не отправляются
+    min_score: float = 0.5            # правка, где слово совсем не похоже на термин по звучанию, отклоняется
+    timeout_s: float = 600.0
+
+
+@dataclass
+class PostprocessCfg:
+    """Правка терминов в готовых репликах по глоссарию (postprocess/). Таблица [postprocess]."""
+    glossary_enabled: bool = True     # точные варианты и созвучие; выключено — текст остаётся как распознан
+    fuzzy_threshold: float = 0.84     # созвучие с термином не ниже — заменяем сами; 1 — только точные варианты
+    ask_threshold: float = 0.70       # от этого и до fuzzy_threshold — не заменяем, а спрашиваем владельца
+    fuzzy_min_len: int = 5            # термины короче по созвучию не ищутся (слишком много совпадений)
+    llm: LlmFixCfg = field(default_factory=LlmFixCfg)
+
+
+@dataclass
 class Config:
     root: Path
     paths: PathsCfg = field(default_factory=PathsCfg)
@@ -153,6 +180,7 @@ class Config:
     speakers: SpeakersCfg = field(default_factory=SpeakersCfg)
     output: OutputCfg = field(default_factory=OutputCfg)
     summary: SummaryCfg = field(default_factory=SummaryCfg)
+    postprocess: PostprocessCfg = field(default_factory=PostprocessCfg)
 
     @property
     def recordings_dir(self) -> Path:
@@ -161,6 +189,10 @@ class Config:
     @property
     def voices_path(self) -> Path:
         return (self.root / self.paths.voices).resolve()
+
+    @property
+    def glossary_path(self) -> Path:
+        return (self.root / Path(self.paths.glossary).expanduser()).resolve()
 
     @property
     def active_apps(self) -> list[AppCfg]:
@@ -187,7 +219,10 @@ _SECTIONS = {
     "speakers": SpeakersCfg,
     "output": OutputCfg,
     "summary": SummaryCfg,
+    "postprocess": PostprocessCfg,
 }
+# вложенные таблицы: [postprocess.llm] -> PostprocessCfg.llm
+_NESTED = {("postprocess", "llm"): LlmFixCfg}
 
 
 def _build(cls: type, data: dict[str, Any], where: str, files: str = "config.toml"):
@@ -195,6 +230,12 @@ def _build(cls: type, data: dict[str, Any], where: str, files: str = "config.tom
     unknown = set(data) - known
     if unknown:
         raise ValueError(f"{files}: неизвестные ключи в [{where}]: {sorted(unknown)}")
+    data = dict(data)
+    for (section, key), sub in _NESTED.items():
+        if section == where and key in data:
+            if not isinstance(data[key], dict):
+                raise ValueError(f"{files}: [{where}.{key}] должна быть таблицей")
+            data[key] = _build(sub, data[key], f"{where}.{key}", files)
     return cls(**data)
 
 
@@ -227,7 +268,9 @@ def _merge(raw: dict[str, Any], over: dict[str, Any]) -> None:
                 old = base.get(key, {})
                 base[key] = {**old, **table} if isinstance(old, dict) and isinstance(table, dict) else table
         else:
-            base.update(values)
+            for key, value in values.items():
+                old = base.get(key)                   # вложенная таблица ([postprocess.llm]) — тоже по ключам
+                base[key] = {**old, **value} if isinstance(old, dict) and isinstance(value, dict) else value
         raw[section] = base
 
 

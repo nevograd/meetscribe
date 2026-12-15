@@ -1,0 +1,27 @@
+# Образец глоссария meetscribe. Свой файл лежит вне репозитория, рядом с базой голосов
+# ([paths] glossary в настройках; по умолчанию ../voices/glossary.yaml). Создать его из старых
+# настроек: meetscribe glossary init. Проверить: meetscribe glossary check. Примеры ниже выдуманы.
+#
+#   canonical — как писать;
+#   aliases   — как распознавание пишет это слово на слух: заменяется точно, без учёта регистра,
+#               пробел = дефис = слитно, падежные окончания учитываются («пеликена» -> Pelican);
+#   fuzzy: false — не искать термин по созвучию (короткие слова и слова, похожие на обычные);
+#   people    — имена: на них разрешено править проходу языковой модели;
+#   exceptions — обычные слова, которые по созвучию заменять нельзя.
+terms:
+  - canonical: 8Wave
+    aliases: [эйт-вейв, эйтвэйв]
+  - canonical: Pelican            # вариантов нет: «пеликен», «пиликэн» найдутся по созвучию
+  - canonical: Mango
+  - canonical: walnut
+  - canonical: lemon drop
+  - canonical: bonus_track
+  - canonical: UFO
+    aliases: [уфо, юфо]
+    fuzzy: false
+  - canonical: пост-релиз
+    aliases: [пасрелиз]
+  - canonical: апельсин
+    aliases: [апельсын]
+people: [Матвей, Мария]
+exceptions: [манго]
