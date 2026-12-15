@@ -63,19 +63,21 @@ final class SettingsModel: ObservableObject {
     @Published var confirmRemoveSummaryModel = false
     private var summaryRefill = false
     private var summaryOpenedForShot = false
-    // Термины
-    @Published var glossary: [String] = []
-    @Published var newTerm = ""
-    @Published var glossaryError: String?
-    @Published var glossaryNote: String?
-    @Published var glossaryBusy = false
+    // Глоссарий и правка терминов
+    @Published var glossaryInfo: GlossaryInfo?
+    @Published var glossaryPath = ""
+    @Published var glossaryEnabled = true
+    @Published var llmEnabled = false
+    @Published var llmChoice: LlmFixChoice = .summaryModel
+    @Published var llmModelText = ""
+    @Published var llmURLText = ""
+    @Published var llmInfo = LlmFixInfo()
+    @Published var termsError: String?
+    @Published var termsNote: String?
+    @Published var termsBusy = false
+    /// Выбрана «другая модель», а её имя ещё не вписано: в настройках такого состояния нет, держим его здесь.
+    private var llmOtherPending = false
     @Published var rawKeepDays = 0
-    @Published var replacements: [Replacement] = []
-    @Published var newVariants = ""
-    @Published var newTarget = ""
-    @Published var replacementsError: String?
-    @Published var replacementsNote: String?
-    @Published var replacementsBusy = false
     // Люди (база голосов)
     @Published var people: [Person] = []
     @Published var voicesPath = ""
@@ -133,6 +135,7 @@ final class SettingsModel: ObservableObject {
     /// Окно закрывают, а в поле осталось несохранённое: сохраняем. Модель живёт, пока движок не ответит, —
     /// иначе не перезапустился бы движок; отказ показываем отдельным окном (настроек уже нет на экране).
     func commitPending() {
+        saveGlossaryPath()
         let pending = [(Self.selfNameKey, selfName, selfNamePending, "Имя в стенограмме"),
                        (Self.recordingsKey, recordings, recordingsPending, "Папка записей")].filter { $0.2 }
         for (key, value, _, what) in pending {
@@ -198,8 +201,7 @@ final class SettingsModel: ObservableObject {
         EngineCLI.async(config, ["config", "set", key, value]) { [weak self] out in
             guard let self else { return }
             if let snap = out.decode(ConfigSnapshot.self) {
-                self.snapshot = snap
-                self.fill(snap)
+                self.adopt(snap, key: key)
                 self.summaryNote = note
             } else {
                 self.summaryError = out.failure
@@ -372,84 +374,168 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    // MARK: термины
+    // MARK: глоссарий и правка терминов
 
-    var glossaryLimit: Int { snapshot?.limit("glossary_max_terms", default: 60) ?? 60 }
+    static let glossaryKey = "paths.glossary"
+    static let llmModelKey = "postprocess.llm.model"
+    static let llmURLKey = "postprocess.llm.base_url"
 
-    func addTerm() {
-        let maxLen = snapshot?.limit("glossary_max_term_len", default: 40) ?? 40
-        switch Glossary.adding(newTerm, to: glossary, maxTerms: glossaryLimit, maxLength: maxLen) {
-        case .failure(let e):
-            glossaryError = e.text
-            glossaryNote = nil
-        case .success(let list):
-            saveGlossary(list, clearField: true)
-        }
-    }
+    var glossaryPending: Bool { snapshot.map { glossaryPath != $0.string(Self.glossaryKey) } ?? false }
+    var llmModelPending: Bool { snapshot.map { llmModelText != $0.string(Self.llmModelKey) } ?? false }
+    var llmURLPending: Bool { snapshot.map { llmURLText != $0.string(Self.llmURLKey) } ?? false }
 
-    func removeTerm(_ term: String) {
-        saveGlossary(Glossary.removing(term, from: glossary), clearField: false)
-    }
-
-    private func saveGlossary(_ list: [String], clearField: Bool) {
-        guard !glossaryBusy else { return }
-        glossaryBusy = true
-        EngineCLI.async(config, ["config", "set", "asr.glossary", Glossary.json(list)]) { [weak self] out in
+    /// Термины правит процесс обработки, а он читает настройки заново на каждую встречу —
+    /// движок из-за них не перезапускаем.
+    private func setTerms(_ key: String, _ value: String, note: String, then: (() -> Void)? = nil) {
+        termsError = nil
+        termsNote = nil
+        termsBusy = true
+        EngineCLI.async(config, ["config", "set", key, value]) { [weak self] out in
             guard let self else { return }
-            self.glossaryBusy = false
+            self.termsBusy = false
             guard let snap = out.decode(ConfigSnapshot.self) else {
-                self.glossaryError = out.failure          // движок отказал — список на экране остаётся как в файле
-                self.glossaryNote = nil
+                self.termsError = out.failure
+                if let old = self.snapshot { self.adopt(old, key: key) }     // вернуть к тому, что реально в файле
                 return
             }
-            self.glossaryError = nil
-            self.snapshot = snap
-            self.fill(snap)
-            if clearField { self.newTerm = "" }
-            self.glossaryNote = "Сохранено. " + Self.nextRunNote
+            self.adopt(snap, key: key)
+            self.termsNote = note
+            then?()
         }
     }
 
-    // MARK: замены после распознавания
+    func setGlossaryEnabled(_ on: Bool) {
+        guard glossaryEnabled != on else { return }
+        glossaryEnabled = on
+        setTerms("postprocess.glossary_enabled", on ? "true" : "false",
+                 note: on ? "Термины будут исправляться по глоссарию. " + Self.nextRunNote
+                          : "Термины исправляться не будут: стенограмма останется такой, как её распознала модель. " + Self.nextRunNote)
+    }
 
-    func addReplacement() {
-        let s = snapshot
-        switch Replacements.adding(variants: newVariants, to: newTarget, list: replacements,
-                                   maxRules: s?.limit("replacements_max_rules", default: 100) ?? 100,
-                                   maxVariants: s?.limit("replacements_max_variants", default: 20) ?? 20,
-                                   maxLength: s?.limit("replacements_max_len", default: 40) ?? 40) {
-        case .failure(let e):
-            replacementsError = e.text
-            replacementsNote = nil
-        case .success(let list):
-            saveReplacements(list, clearFields: true)
+    func saveGlossaryPath() {
+        let value = glossaryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard glossaryPending, !value.isEmpty else { return }
+        setTerms(Self.glossaryKey, value, note: "Глоссарий: \(value). " + Self.nextRunNote)
+    }
+
+    func chooseGlossary() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsOtherFileTypes = true
+        panel.prompt = "Выбрать"
+        panel.message = "Файл глоссария (glossary.yaml)"
+        if let path = glossaryInfo?.path, !path.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: path).deletingLastPathComponent()
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            glossaryPath = url.path
+            setTerms(Self.glossaryKey, url.path, note: "Глоссарий: \(url.path). " + Self.nextRunNote)
         }
     }
 
-    func removeReplacement(_ target: String) {
-        saveReplacements(Replacements.removing(target, from: replacements), clearFields: false)
+    /// Открывает файл глоссария в текстовом редакторе.
+    func openGlossary() {
+        ensureGlossary { Self.openInEditor($0) }
     }
 
-    private func saveReplacements(_ list: [Replacement], clearFields: Bool) {
-        guard !replacementsBusy else { return }
-        replacementsBusy = true
-        EngineCLI.async(config, ["config", "set", "asr.replacements", Replacements.json(list)]) { [weak self] out in
+    /// Файл глоссария для правки. Если его ещё нет, движок создаёт его: из прежних списков терминов и замен,
+    /// а если их не было — пустой, с примером в комментарии.
+    func ensureGlossary(_ then: @escaping (String) -> Void) {
+        guard let info = glossaryInfo else { return }
+        if info.exists {
+            then(info.path)
+            return
+        }
+        termsError = nil
+        termsBusy = true
+        EngineCLI.async(config, ["glossary", "init", "--json"]) { [weak self] out in
             guard let self else { return }
-            self.replacementsBusy = false
-            guard let snap = out.decode(ConfigSnapshot.self) else {
-                self.replacementsError = out.failure      // движок отказал — словарь на экране остаётся как в файле
-                self.replacementsNote = nil
+            guard out.code == 0 else {
+                self.termsBusy = false
+                self.termsError = out.failure
                 return
             }
-            self.replacementsError = nil
-            self.snapshot = snap
-            self.fill(snap)
-            if clearFields {
-                self.newVariants = ""
-                self.newTarget = ""
+            EngineCLI.async(self.config, ["config", "get"]) { [weak self] out in
+                guard let self else { return }
+                self.termsBusy = false
+                if let snap = out.decode(ConfigSnapshot.self) { self.adopt(snap) }
+                self.termsNote = "Глоссарий создан: \(info.path)."
+                then(info.path)
             }
-            self.replacementsNote = "Сохранено. " + Self.nextRunNote
         }
+    }
+
+    func revealGlossary() {
+        guard let path = glossaryInfo?.path, !path.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    /// После правки файла в редакторе: перечитать, сколько в нём терминов и читается ли он.
+    func reloadGlossary() {
+        EngineCLI.async(config, ["config", "get"]) { [weak self] out in
+            guard let self, let snap = out.decode(ConfigSnapshot.self) else { return }
+            self.adopt(snap)
+            self.termsNote = "Глоссарий перечитан."
+        }
+    }
+
+    /// У файла .yaml может не быть программы по умолчанию — тогда открываем его в TextEdit.
+    static func openInEditor(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        if NSWorkspace.shared.urlForApplication(toOpen: url) != nil, NSWorkspace.shared.open(url) { return }
+        NSWorkspace.shared.open([url], withApplicationAt: URL(fileURLWithPath: "/System/Applications/TextEdit.app"),
+                                configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    func setLlmEnabled(_ on: Bool) {
+        guard llmEnabled != on else { return }
+        llmEnabled = on
+        setTerms("postprocess.llm.enabled", on ? "true" : "false",
+                 note: on ? "После правки по глоссарию стенограмму будет читать языковая модель на этом Mac. " + Self.nextRunNote
+                          : "Проход языковой модели выключен. " + Self.nextRunNote)
+    }
+
+    /// Чем делать проход: моделью для итогов, другой моделью с диска или сервером моделей на этом Mac.
+    func chooseLlm(_ choice: LlmFixChoice) {
+        guard choice != llmChoice, let snap = snapshot else { return }
+        let backend = snap.string("postprocess.llm.backend")
+        llmChoice = choice
+        llmOtherPending = choice == .otherModel
+        switch choice {
+        case .summaryModel:
+            let clear = { [weak self] in
+                guard let self, self.snapshot?.string(Self.llmModelKey).isEmpty == false else { return }
+                self.setTerms(Self.llmModelKey, "", note: "Проход — моделью, которой пишутся итоги. " + Self.nextRunNote)
+            }
+            if backend != "mlx" {
+                setTerms("postprocess.llm.backend", "mlx", note: "Проход — моделью, которой пишутся итоги. " + Self.nextRunNote, then: clear)
+            } else {
+                clear()
+            }
+        case .otherModel:
+            if backend != "mlx" {
+                setTerms("postprocess.llm.backend", "mlx", note: "Впишите имя модели в кэше моделей или папку модели.")
+            } else {
+                termsNote = "Впишите имя модели в кэше моделей или папку модели."
+            }
+        case .server:
+            setTerms("postprocess.llm.backend", "server",
+                     note: "Проход — через сервер моделей на этом Mac: впишите его адрес и имя модели. " + Self.nextRunNote)
+        }
+    }
+
+    func saveLlmModel() {
+        let value = llmModelText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard llmModelPending else { return }
+        llmOtherPending = llmChoice == .otherModel && value.isEmpty
+        setTerms(Self.llmModelKey, value, note: "Модель для прохода: \(value.isEmpty ? "та же, что пишет итоги" : value). " + Self.nextRunNote)
+    }
+
+    func saveLlmURL() {
+        let value = llmURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard llmURLPending, !value.isEmpty else { return }
+        setTerms(Self.llmURLKey, value, note: "Адрес сервера моделей: \(value). " + Self.nextRunNote)
     }
 
     // MARK: люди
@@ -529,22 +615,32 @@ final class SettingsModel: ObservableObject {
         }
     }
 
+    /// Поля ввода и их ключи: несохранённый текст в них не затирается, когда сохраняется что-то другое.
+    private static let textFields: [(ReferenceWritableKeyPath<SettingsModel, String>, String)] = [
+        (\.selfName, selfNameKey), (\.recordings, recordingsKey), (\.glossaryPath, glossaryKey),
+        (\.llmModelText, llmModelKey), (\.llmURLText, llmURLKey),
+    ]
+
+    /// Принимает снимок настроек от движка. key — что сейчас сохранялось: его поле берётся из снимка.
+    private func adopt(_ snap: ConfigSnapshot, key: String? = nil) {
+        let old = snapshot
+        let kept = Self.textFields.compactMap { field -> (ReferenceWritableKeyPath<SettingsModel, String>, String)? in
+            guard field.1 != key, let old, self[keyPath: field.0] != old.string(field.1) else { return nil }
+            return (field.0, self[keyPath: field.0])
+        }
+        snapshot = snap
+        fill(snap)
+        for (path, text) in kept { self[keyPath: path] = text }
+    }
+
     private func apply(_ out: CLIOutput, changed: Bool, key: String? = nil) {
-        // Несохранённый текст в полях ввода не затираем, когда сохраняется что-то другое (переключатель рядом).
-        let keepName = selfNamePending && key != Self.selfNameKey ? selfName : nil
-        let keepDir = recordingsPending && key != Self.recordingsKey ? recordings : nil
         guard let snap = out.decode(ConfigSnapshot.self) else {
             error = out.failure
-            if let old = snapshot { fill(old) }           // вернуть переключатели к тому, что реально в файле
-            if let keepName { selfName = keepName }
-            if let keepDir { recordings = keepDir }
+            if let old = snapshot { adopt(old, key: key) }   // вернуть переключатели к тому, что реально в файле
             return
         }
         error = nil
-        snapshot = snap
-        fill(snap)
-        if let keepName { selfName = keepName }
-        if let keepDir { recordings = keepDir }
+        adopt(snap, key: key)
         if changed { note = SettingsText.saved(to: snap.savedTo) + " " + onChanged() }
     }
 
@@ -555,9 +651,17 @@ final class SettingsModel: ObservableObject {
         apps = snap.apps
         autoProcess = snap.bool("watch.auto_process")
         deleteRaw = snap.bool("output.delete_raw")
-        glossary = snap.strings("asr.glossary")
         rawKeepDays = snap.int("output.raw_keep_days")
-        replacements = Replacements.parse(snap.values["asr.replacements"])
+        glossaryInfo = snap.glossary
+        glossaryPath = snap.string(Self.glossaryKey)
+        glossaryEnabled = snap.bool("postprocess.glossary_enabled")
+        llmEnabled = snap.bool("postprocess.llm.enabled")
+        llmModelText = snap.string(Self.llmModelKey)
+        llmURLText = snap.string(Self.llmURLKey)
+        llmInfo = snap.llmFix
+        let choice = LlmFixChoice.current(backend: snap.string("postprocess.llm.backend"), model: llmModelText)
+        if choice != .summaryModel { llmOtherPending = false }
+        llmChoice = llmOtherPending ? .otherModel : choice
     }
 
     func refreshSystem() {
@@ -636,7 +740,7 @@ struct SettingsView: View {
         case .recognition:
             Form {
                 ModelsSection(model: model, downloads: model.downloads)
-                GlossarySection(model: model)
+                TermsSection(model: model)
             }
         case .summary: Form { SummarySection(model: model, downloads: model.downloads) }
         case .people: Form { PeopleSection(model: model) }
@@ -1001,86 +1105,85 @@ struct ModelsSection: View {
     }
 }
 
-/// Термины: подсказка для Whisper и словарь замен после распознавания (для любой модели).
-struct GlossarySection: View {
+/// Термины: глоссарий (файл), правка по нему после распознавания и проход локальной языковой модели.
+struct TermsSection: View {
     @ObservedObject var model: SettingsModel
 
     var body: some View {
         Section {
-            Text("Подсказка для Whisper").font(.headline)
-            if model.glossary.isEmpty {
-                Text("Список пуст.").foregroundStyle(.secondary)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
-                    ForEach(model.glossary, id: \.self) { term in
-                        HStack(spacing: 4) {
-                            Text(term).lineLimit(1).truncationMode(.middle)
-                            Button { model.removeTerm(term) } label: { Image(systemName: "xmark.circle.fill") }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.secondary)
-                                .disabled(model.glossaryBusy)
-                                .help("Убрать «\(term)»")
-                                .accessibilityLabel("Убрать \(term)")
-                        }
-                        .padding(.leading, 9).padding(.trailing, 5).padding(.vertical, 3)
-                        .background(Capsule().fill(Color.secondary.opacity(0.15)))
-                    }
+            Toggle("Исправлять термины по глоссарию", isOn: Binding(get: { model.glossaryEnabled }, set: { model.setGlossaryEnabled($0) }))
+            Text("После распознавания слова, записанные на слух («пеликен»), заменяются написанием из глоссария («Pelican»): точно — по вариантам «как слышится», и по созвучию. О слове, в котором программа не уверена, она спросит: меню встречи → «Что это за слово?». Текст до правки остаётся рядом со стенограммой (.raw.txt).")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                TextField("Файл глоссария", text: $model.glossaryPath)
+                    .labelsHidden().textFieldStyle(.roundedBorder)
+                    .onSubmit { model.saveGlossaryPath() }
+                if model.glossaryPending {
+                    Button("Сохранить") { model.saveGlossaryPath() }.disabled(model.termsBusy)
                 }
+                Button("Выбрать…") { model.chooseGlossary() }.disabled(model.termsBusy)
+            }
+            if let g = model.glossaryInfo {
+                Label(g.status, systemImage: g.ok ? "text.book.closed" : "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(g.ok ? Color.secondary : Color.red)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
             HStack {
-                TextField("Новый термин", text: $model.newTerm, prompt: Text("например, Pelican"))
-                    .onSubmit { model.addTerm() }
-                Button("Добавить") { model.addTerm() }.disabled(model.glossaryBusy)
+                Button("Открыть глоссарий") { model.openGlossary() }.disabled(model.termsBusy || model.glossaryInfo == nil)
+                Button("Показать в Finder") { model.revealGlossary() }.disabled(model.glossaryInfo?.exists != true)
+                Button("Перечитать") { model.reloadGlossary() }.disabled(model.termsBusy)
+                if model.termsBusy { ProgressView().controlSize(.small) }
             }
-            if let e = model.glossaryError {
-                Text(e).font(.callout).foregroundStyle(.red).textSelection(.enabled)
-            }
-            if let n = model.glossaryNote {
-                Label(n, systemImage: "checkmark.circle").font(.callout).foregroundStyle(.secondary)
-            }
-            Text("Названия и слова, которые модель должна писать правильно: \(model.glossary.count) из \(model.glossaryLimit). Список учитывает только Whisper; Parakeet и GigaAM подсказок не принимают.")
-                .font(.caption).foregroundStyle(.secondary)
+            Text("Глоссарий — текстовый файл: как писать термин (canonical), как он слышится (aliases), имена (people) и обычные слова, которые заменять нельзя (exceptions). Он же подсказывает слова модели Whisper. Файл личный и лежит рядом с базой голосов.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
-            Text("Замены после распознавания").font(.headline)
-            if model.replacements.isEmpty {
-                Text("Замен нет.").foregroundStyle(.secondary)
-            } else {
-                ForEach(model.replacements) { r in
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(r.fromText).foregroundStyle(.secondary)
-                        Image(systemName: "arrow.right").font(.caption).foregroundStyle(.secondary)
-                        Text(r.to).fontWeight(.medium)
-                        Spacer()
-                        Button { model.removeReplacement(r.to) } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.secondary)
-                            .disabled(model.replacementsBusy)
-                            .help("Убрать замену на «\(r.to)»")
-                            .accessibilityLabel("Убрать замену на \(r.to)")
+            Toggle("Проход языковой модели", isOn: Binding(get: { model.llmEnabled }, set: { model.setLlmEnabled($0) }))
+            Text("Модель на этом Mac читает готовую стенограмму и предлагает правки терминов; принимаются только те, что ведут к написанию из глоссария. Обработка встречи становится дольше — по замеру около 10 секунд на минуту встречи. Наружу ничего не уходит.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if model.llmEnabled {
+                Picker("Модель", selection: Binding(get: { model.llmChoice }, set: { model.chooseLlm($0) })) {
+                    ForEach(LlmFixChoice.allCases) { choice in
+                        Text(choice == .summaryModel && !model.llmInfo.defaultModel.isEmpty
+                             ? "\(choice.title) (\(model.llmInfo.defaultModel))" : choice.title).tag(choice)
                     }
                 }
+                .disabled(model.termsBusy)
+                if model.llmChoice == .server {
+                    HStack {
+                        Text("Адрес").frame(width: 70, alignment: .leading)
+                        TextField("Адрес", text: $model.llmURLText, prompt: Text("http://localhost:1234/v1"))
+                            .labelsHidden().textFieldStyle(.roundedBorder)
+                            .onSubmit { model.saveLlmURL() }
+                        Button("Сохранить") { model.saveLlmURL() }.disabled(!model.llmURLPending || model.termsBusy)
+                    }
+                }
+                if model.llmChoice != .summaryModel {
+                    HStack {
+                        Text("Модель").frame(width: 70, alignment: .leading)
+                        TextField("Модель", text: $model.llmModelText,
+                                  prompt: Text(model.llmChoice == .server ? "имя модели на сервере" : "имя в кэше моделей или папка"))
+                            .labelsHidden().textFieldStyle(.roundedBorder)
+                            .onSubmit { model.saveLlmModel() }
+                        Button("Сохранить") { model.saveLlmModel() }.disabled(!model.llmModelPending || model.termsBusy)
+                    }
+                }
+                if model.llmChoice == .server {
+                    Text("Адрес — только этого Mac (localhost): на другой компьютер текст встречи не отправляется.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let w = model.llmInfo.warning(model.llmChoice) {
+                    Label(w, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            HStack {
-                TextField("Как распознаётся", text: $model.newVariants, prompt: Text("как распознаётся: эйт-вейв, эйтвэйв"))
-                    .labelsHidden()
-                    .onSubmit { model.addReplacement() }
-                Image(systemName: "arrow.right").foregroundStyle(.secondary)
-                TextField("Как писать", text: $model.newTarget, prompt: Text("как писать: 8Wave"))
-                    .labelsHidden()
-                    .frame(width: 150)
-                    .onSubmit { model.addReplacement() }
-                Button("Добавить") { model.addReplacement() }.disabled(model.replacementsBusy)
-            }
-            if let e = model.replacementsError {
+            if let e = model.termsError {
                 Text(e).font(.callout).foregroundStyle(.red).textSelection(.enabled)
             }
-            if let n = model.replacementsNote {
+            if let n = model.termsNote {
                 Label(n, systemImage: "checkmark.circle").font(.callout).foregroundStyle(.secondary)
             }
-            Text("Работает с любой моделью: после распознавания вариант заменяется правильным написанием. Совпадает слово целиком, регистр не важен, пробел и дефис равны. Падежные окончания учитываются сами: «пеликана» станет Pelican, «апельсыну» — «апельсину». Готовые стенограммы не меняются.")
-                .font(.caption).foregroundStyle(.secondary)
         } header: {
-            Text("Термины для распознавания")
+            Text("Термины и глоссарий")
         }
     }
 }
@@ -1148,6 +1251,7 @@ struct PeopleSection: View {
 @MainActor
 final class WindowManager: NSObject, NSWindowDelegate {
     private var whoWindows: [String: NSWindow] = [:]
+    private var wordsWindows: [String: NSWindow] = [:]
     private var settingsWindow: NSWindow?
     private let config: EngineConfig
     private let logPath: String
@@ -1179,6 +1283,31 @@ final class WindowManager: NSObject, NSWindowDelegate {
         bring(w)
     }
 
+    func showWords(session: String) {
+        if let w = wordsWindows[session] {
+            bring(w)
+            return
+        }
+        let model = WordsModel(config: config, session: session) { [weak self] in self?.onDataChanged() }
+        let w = makeWindow("Что это за слово? — \(SessionInfo.prettyName(session))", NSSize(width: 680, height: 620), WordsView(model: model))
+        w.identifier = NSUserInterfaceItemIdentifier("words:" + session)
+        wordsWindows[session] = w
+        bring(w)
+        snapshotIfAsked(w)
+    }
+
+    /// MEETSCRIBE_SNAPSHOT — только для проверки: через 4 с окно рисуется в PNG самим приложением
+    /// (снимку экрана нужна «Запись экрана» у того, кто снимает, а этому способу — нет).
+    private func snapshotIfAsked(_ window: NSWindow) {
+        guard let shot = ProcessInfo.processInfo.environment["MEETSCRIBE_SNAPSHOT"] else { return }
+        Task { @MainActor [weak window] in
+            try? await Task.sleep(for: .seconds(4))
+            guard let v = window?.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+            v.cacheDisplay(in: v.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shot))
+        }
+    }
+
     func showSettings() {
         if let w = settingsWindow {
             bring(w)
@@ -1197,16 +1326,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         w.identifier = NSUserInterfaceItemIdentifier("settings")
         settingsWindow = w
         bring(w)
-        // MEETSCRIBE_SNAPSHOT — только для проверки: через 4 с окно рисуется в PNG самим приложением
-        // (снимку экрана нужна «Запись экрана» у того, кто снимает, а этому способу — нет).
-        if let shot = ProcessInfo.processInfo.environment["MEETSCRIBE_SNAPSHOT"] {
-            Task { @MainActor [weak w] in
-                try? await Task.sleep(for: .seconds(4))
-                guard let v = w?.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
-                v.cacheDisplay(in: v.bounds, to: rep)
-                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shot))
-            }
-        }
+        snapshotIfAsked(w)
     }
 
     private func makeWindow<V: View>(_ title: String, _ size: NSSize, _ view: V) -> NSWindow {
@@ -1234,6 +1354,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
             settingsWindow = nil
         }
         whoWindows = whoWindows.filter { $0.value !== w }
+        wordsWindows = wordsWindows.filter { $0.value !== w }
         w.contentViewController = nil                  // освобождает модель и останавливает проигрывание
     }
 }

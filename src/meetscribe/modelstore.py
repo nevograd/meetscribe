@@ -53,20 +53,20 @@ MODELS: tuple[ModelSpec, ...] = (
         id="whisper_mlx", title="Whisper large-v3-turbo",
         repos=(Repo("mlx-community/whisper-large-v3-turbo", ("config.json", "weights.safetensors")),),
         size_mb=1614, package="mlx_whisper", extra="whisper", uses_glossary=True,
-        note="MLX. Многоязычная, учитывает список терминов.",
+        note="MLX. Многоязычная; глоссарий подсказывает ей слова при распознавании.",
     ),
     ModelSpec(
         id="parakeet", title="Parakeet TDT v3",
         repos=(Repo("mlx-community/parakeet-tdt-0.6b-v3", ("config.json", "model.safetensors")),),
         size_mb=2509, package="parakeet_mlx", extra="parakeet", uses_glossary=False,
-        note="MLX. 25 европейских языков, список терминов не использует.",
+        note="MLX. 25 европейских языков; подсказок не берёт — термины правятся после распознавания.",
     ),
     ModelSpec(
         id="gigaam", title="GigaAM v3 (e2e, с пунктуацией)",
         repos=(Repo("istupakov/gigaam-v3-onnx", GIGAAM_FILES, GIGAAM_FILES + ("v3_e2e_rnnt.yaml",)),
                Repo("istupakov/silero-vad-onnx", ("silero_vad.onnx",), ("silero_vad.onnx", "config.json"))),
         size_mb=895, package="onnx_asr", extra="gigaam", uses_glossary=False,
-        note="ONNX на процессоре. Только русский, список терминов не использует.",
+        note="ONNX на процессоре. Только русский; подсказок не берёт — термины правятся после распознавания.",
     ),
 )
 

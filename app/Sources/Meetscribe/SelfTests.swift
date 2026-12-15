@@ -52,16 +52,80 @@ import MeetscribeCore
     return condition()
 }
 
+/// Конфиг лежит во временной папке? Самопроверки, которые что-то меняют, работают только с таким.
+private func isDraft(_ engine: EngineConfig) -> Bool {
+    let path = URL(fileURLWithPath: engine.configPath).resolvingSymlinksInPath().path
+    // resolvingSymlinksInPath у /private/tmp отрезает «/private» — принимаем оба написания.
+    return ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"].contains { path.hasPrefix($0) }
+}
+
+/// `--selftest-words <встреча>`: вызывает методы за кнопками окна «Что это за слово?» и сверяет результат с тем,
+/// что отвечает движок. МЕНЯЕТ стенограмму встречи и глоссарий, поэтому работает только на черновом конфиге
+/// во временной папке. Нужна встреча с двумя вопросами, у первого — предложение из глоссария и звук.
+@MainActor func selftestWords(session: String) -> Int32 {
+    let engine = EngineConfig.resolve(env: ProcessInfo.processInfo.environment, info: Bundle.main.infoDictionary ?? [:],
+                                      home: FileManager.default.homeDirectoryForCurrentUser.path)
+    guard isDraft(engine) else {
+        print("отказ: --selftest-words меняет стенограмму и глоссарий; конфиг должен лежать во временной папке")
+        return 2
+    }
+    var failed = 0
+    func check(_ ok: Bool, _ what: String) {
+        print((ok ? "  ok   " : "  СБОЙ ") + what)
+        if !ok { failed += 1 }
+    }
+    func left() -> Int? {
+        EngineCLI.run(engine, ["list", "--json"]).decode([SessionInfo].self)?.first { $0.session == session }?.wordQuestions
+    }
+    var changed = 0
+    let m = WordsModel(config: engine, session: session) { changed += 1 }
+    m.load()
+    guard wait("загрузка вопросов", { !m.loading }), m.error == nil, m.questions.count >= 2 else {
+        print("нужна встреча с двумя вопросами о словах: \(m.error ?? "вопросов \(m.questions.count)")")
+        return 1
+    }
+    let n = m.questions.count
+    check(left() == n && !m.terms.isEmpty && m.glossaryError == nil, "вопросов \(n), как в списке встреч; терминов в глоссарии \(m.terms.count)")
+    let first = m.questions[0]
+    guard let term = first.suggestions.first?.term, let place = first.places.first, let clip = place.clip else {
+        print("у первого вопроса нет предложения из глоссария или звука")
+        return 1
+    }
+    check(FileManager.default.fileExists(atPath: clip), "фрагмент со словом лежит на диске")
+    m.toggle(place)
+    check(m.playing == clip && m.rowErrors["__player"] == nil, "фрагмент проигрывается")
+    m.toggle(place)
+    check(m.playing == nil, "повторное нажатие останавливает")
+    m.typed[first.id] = String(term.prefix(2)).uppercased()
+    check(m.hints(for: first.id).contains(term), "по первым буквам подсказан термин из глоссария")
+    m.fix(first, as: term.uppercased())                                  // регистр — как в глоссарии
+    _ = wait("исправление", { !m.busy.contains(first.id) && m.questions.count == n - 1 })
+    check(m.notes.last?.contains("→ \(term): исправлено в стенограмме") == true && m.rowErrors[first.id] == nil,
+          "исправлено: \(m.notes.last ?? m.rowErrors[first.id] ?? "нет ответа")")
+    let txt = m.txtPath.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) } ?? ""
+    check(txt.contains(term) && !txt.lowercased().contains(first.id), "в стенограмме теперь «\(term)», прежнего слова нет")
+    let glossary = m.glossaryPath.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) } ?? ""
+    check(glossary.contains(first.id), "вариант «\(first.id)» записан в глоссарий")
+    check(left() == n - 1 && changed == 1, "в списке встреч вопросов стало \(n - 1)")
+    let second = m.questions[0]
+    m.keep(second)
+    _ = wait("обычное слово", { !m.busy.contains(second.id) && m.questions.count == n - 2 })
+    check(m.notes.last?.contains("обычное слово: записано в исключения") == true, "обычное слово: \(m.notes.last ?? "нет ответа")")
+    for q in m.questions { m.skip(q) }
+    _ = wait("пропуск остальных", { m.questions.isEmpty && m.busy.isEmpty })
+    check(left() == 0, "вопросов у встречи не осталось")
+    print(failed == 0 ? "итог: всё сошлось" : "итог: сбоев \(failed)")
+    return failed == 0 ? 0 : 1
+}
+
 /// `--selftest-settings`: вызывает методы, которые стоят за кнопками разделов «Модель распознавания»,
-/// «Термины» и «Люди», и сверяет результат с тем, что отвечает движок. МЕНЯЕТ конфиг и базу голосов,
+/// «Термины и глоссарий» и «Люди», и сверяет результат с тем, что отвечает движок. МЕНЯЕТ конфиг и базу голосов,
 /// поэтому работает только на черновом конфиге во временной папке.
 @MainActor func selftestSettings() -> Int32 {
     let engine = EngineConfig.resolve(env: ProcessInfo.processInfo.environment, info: Bundle.main.infoDictionary ?? [:],
                                       home: FileManager.default.homeDirectoryForCurrentUser.path)
-    let path = URL(fileURLWithPath: engine.configPath).resolvingSymlinksInPath().path
-    // resolvingSymlinksInPath у /private/tmp отрезает «/private» — принимаем оба написания.
-    guard ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"].contains(where: { path.hasPrefix($0) }) else {
-        print("отказ: --selftest-settings меняет настройки и базу голосов; конфиг должен лежать во временной папке, а это \(path)")
+    guard isDraft(engine) else {
+        print("отказ: --selftest-settings меняет настройки и базу голосов; конфиг должен лежать во временной папке, а это \(engine.configPath)")
         return 2
     }
     var failed = 0
@@ -73,8 +137,8 @@ import MeetscribeCore
     let m = SettingsModel(config: engine, logPath: "", downloads: downloads, notifications: { $0(.unavailable) }, onChanged: { "движок перезапущен" })
     m.load()
     guard wait("загрузка настроек", { m.snapshot != nil && m.models.count == 3 && !m.voicesPath.isEmpty }) else { return 1 }
-    let terms0 = m.glossary, people0 = m.people.map(\.name), backend0 = m.snapshot?.string("asr.backend") ?? ""
-    print("загружено: моделей \(m.models.count), терминов \(terms0.count), людей \(people0.count), модель \(backend0)")
+    let people0 = m.people.map(\.name), backend0 = m.snapshot?.string("asr.backend") ?? ""
+    print("загружено: моделей \(m.models.count), терминов в глоссарии \(m.glossaryInfo?.terms ?? -1), людей \(people0.count), модель \(backend0)")
 
     print("поля ввода без Enter:")
     func savedName() -> String { EngineCLI.run(engine, ["config", "get"]).decode(ConfigSnapshot.self)?.string("speakers.self_name") ?? "?" }
@@ -226,52 +290,65 @@ import MeetscribeCore
         check(false, "движок не отдал настройки итогов")
     }
 
-    print("термины:")
-    m.newTerm = "  Papaya   Tree "
-    m.addTerm()
-    _ = wait("добавление термина", { !m.glossaryBusy && m.glossary.count == terms0.count + 1 })
-    check(m.glossary.last == "Papaya Tree" && m.newTerm.isEmpty && m.glossaryError == nil, "добавлен «Papaya Tree», поле очищено")
-    check(EngineCLI.run(engine, ["config", "get"]).decode(ConfigSnapshot.self)?.strings("asr.glossary") == m.glossary, "config get отдаёт тот же список")
-    m.newTerm = "papaya tree"
-    m.addTerm()
-    check(m.glossaryError == "«papaya tree» уже есть в списке." && m.glossary.count == terms0.count + 1, "повтор не добавлен: \(m.glossaryError ?? "")")
-    m.newTerm = String(repeating: "ы", count: 41)
-    m.addTerm()
-    check(m.glossaryError?.contains("Слишком длинно") == true, "слишком длинный отклонён")
-    m.removeTerm("Papaya Tree")
-    _ = wait("удаление термина", { !m.glossaryBusy && m.glossary == terms0 })
-    check(m.glossary == terms0 && m.glossaryNote != nil, "убран, список как был: \(m.glossary.count)")
+    print("глоссарий и правка терминов:")
+    func config() -> ConfigSnapshot? { EngineCLI.run(engine, ["config", "get"]).decode(ConfigSnapshot.self) }
+    let local = m.snapshot?.localConfig ?? ""
+    let glossaryOn0 = m.glossaryEnabled, path0 = m.glossaryPath
+    check(m.glossaryInfo != nil && !path0.isEmpty, "сведения о глоссарии есть: \(m.glossaryInfo?.status ?? "нет")")
+    if m.glossaryInfo?.exists == false {
+        var created = ""
+        m.ensureGlossary { created = $0 }
+        _ = wait("создание глоссария", { !created.isEmpty && !m.termsBusy })
+        check(FileManager.default.fileExists(atPath: created) && m.glossaryInfo?.exists == true && m.glossaryInfo?.ok == true,
+              "файл глоссария создан и читается: \(m.glossaryInfo?.status ?? "")")
+    }
+    m.setGlossaryEnabled(!glossaryOn0)
+    _ = wait("выключатель правки", { !m.termsBusy && config()?.bool("postprocess.glossary_enabled") == !glossaryOn0 })
+    check(m.glossaryEnabled == !glossaryOn0 && m.termsNote != nil && m.termsError == nil, "правка по глоссарию переключена")
+    check((try? String(contentsOfFile: local, encoding: .utf8))?.contains("glossary_enabled") == true, "записано в личный файл")
+    m.glossaryPath = path0 + ".черновик"                                   // путь вписан без Enter
+    m.setGlossaryEnabled(glossaryOn0)
+    _ = wait("возврат выключателя", { !m.termsBusy && config()?.bool("postprocess.glossary_enabled") == glossaryOn0 })
+    check(m.glossaryPending && m.glossaryPath == path0 + ".черновик" && config()?.string("paths.glossary") == path0,
+          "выключатель возвращён, вписанный путь не затёрт, в файле — прежний")
+    let broken = URL(fileURLWithPath: engine.configPath).deletingLastPathComponent().appendingPathComponent("broken-glossary.yaml").path
+    try? "terms: [{canonical: A1}, {canonical: a1}]".write(toFile: broken, atomically: true, encoding: .utf8)
+    m.glossaryPath = broken
+    m.saveGlossaryPath()
+    _ = wait("отказ по негодному файлу", { !m.termsBusy && m.termsError != nil })
+    check(m.termsError?.contains("paths.glossary") == true && config()?.string("paths.glossary") == path0 && m.glossaryPath == path0,
+          "негодный файл глоссария отклонён, путь прежний")
 
-    print("замены после распознавания:")
-    let rules0 = m.replacements
-    let config = { EngineCLI.run(engine, ["config", "get"]).decode(ConfigSnapshot.self) }
-    m.newVariants = "  Папайя-три,  папайятри "
-    m.newTarget = " Papaya  Tree"
-    m.addReplacement()
-    _ = wait("добавление замены", { !m.replacementsBusy && m.replacements.count == rules0.count + 1 })
-    check(m.replacements.last == Replacement(to: "Papaya Tree", from: ["Папайя-три", "папайятри"])
-          && m.newVariants.isEmpty && m.newTarget.isEmpty && m.replacementsError == nil, "добавлена замена на «Papaya Tree», поля очищены")
-    check(Replacements.parse(config()?.values["asr.replacements"]) == m.replacements, "config get отдаёт тот же словарь")
-    m.newVariants = "папайя тры"
-    m.newTarget = "Papaya Tree"
-    m.addReplacement()
-    _ = wait("второй вариант", { !m.replacementsBusy && m.replacements.last?.from.count == 3 })
-    check(m.replacements.count == rules0.count + 1 && m.replacements.last?.from.last == "папайя тры", "вариант добавлен к той же замене")
-    m.newVariants = "папайя три"
-    m.newTarget = "Папайя"
-    m.addReplacement()
-    check(m.replacementsError == "«папайя три» уже заменяется на «Papaya Tree»." && m.replacements.count == rules0.count + 1,
-          "вариант, занятый другой заменой, отклонён сразу")
-    m.newVariants = "си++"
-    m.newTarget = "C++"
-    m.addReplacement()
-    _ = wait("отказ движка", { !m.replacementsBusy && m.replacementsError?.contains("буквы, цифры") == true })
-    check(m.replacementsError?.contains("буквы, цифры") == true && Replacements.parse(config()?.values["asr.replacements"]) == m.replacements
-          && m.replacements.count == rules0.count + 1, "негодный вариант отклонил движок, словарь не изменился")
-    m.removeReplacement("Papaya Tree")
-    _ = wait("удаление замены", { !m.replacementsBusy && m.replacements == rules0 })
-    check(m.replacements == rules0 && Replacements.parse(config()?.values["asr.replacements"]) == rules0 && m.replacementsNote != nil,
-          "замена убрана, словарь как был: \(rules0.count)")
+    let llmOn0 = m.llmEnabled
+    m.setLlmEnabled(true)
+    _ = wait("проход модели включён", { !m.termsBusy && config()?.bool("postprocess.llm.enabled") == true })
+    check(m.llmEnabled && m.llmChoice == .summaryModel, "проход языковой модели включён, модель — та же, что для итогов")
+    m.chooseLlm(.server)
+    _ = wait("сервер моделей", { !m.termsBusy && config()?.string("postprocess.llm.backend") == "server" })
+    check(m.llmChoice == .server, "выбран сервер моделей на этом Mac")
+    let url0 = m.llmURLText
+    m.llmURLText = "https://api.example.com/v1"
+    m.saveLlmURL()
+    _ = wait("отказ по чужому адресу", { !m.termsBusy && m.termsError != nil })
+    check(m.termsError != nil && config()?.string("postprocess.llm.base_url") == url0 && m.llmURLText == url0,
+          "адрес не этого Mac отклонён: \(m.termsError ?? "")")
+    m.llmModelText = "pelican-mini"
+    m.saveLlmModel()
+    _ = wait("имя модели", { !m.termsBusy && config()?.string("postprocess.llm.model") == "pelican-mini" })
+    check(!m.llmModelPending && m.termsError == nil, "имя модели на сервере записано")
+    m.chooseLlm(.otherModel)
+    _ = wait("другая модель", { !m.termsBusy && config()?.string("postprocess.llm.backend") == "mlx" })
+    check(m.llmChoice == .otherModel && m.llmInfo.modelReady == false && m.llmInfo.warning(.otherModel) != nil,
+          "другая модель: такой на диске нет — предупреждение")
+    m.chooseLlm(.summaryModel)
+    _ = wait("модель для итогов", { !m.termsBusy && config()?.string("postprocess.llm.model") == "" })
+    check(m.llmChoice == .summaryModel && config()?.string("postprocess.llm.backend") == "mlx", "возвращена модель для итогов")
+    m.chooseLlm(.otherModel)
+    check(m.llmChoice == .otherModel && config()?.string("postprocess.llm.model") == "", "«другая модель» выбрана, имя ещё не вписано")
+    m.chooseLlm(.summaryModel)
+    m.setLlmEnabled(llmOn0)
+    _ = wait("возврат прохода", { !m.termsBusy && config()?.bool("postprocess.llm.enabled") == llmOn0 })
+    check(m.llmEnabled == llmOn0, "проход языковой модели возвращён")
 
     print("модель распознавания:")
     if let other = m.models.first(where: { !$0.selected && $0.downloaded && $0.blocker == nil }) {

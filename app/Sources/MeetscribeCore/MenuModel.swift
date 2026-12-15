@@ -10,6 +10,8 @@ public enum MenuAction: Equatable, Sendable {
     case recordNow, stopRecording
     case pause(PauseKind), resume
     case who(session: String)
+    /// Окно «Что это за слово?»: слова встречи, в которых программа не уверена.
+    case words(session: String)
     /// Заявка движку «напиши итоги этой встречи»; force — переписать готовые (прежние останутся в .bak).
     case summarize(session: String, force: Bool)
     /// В Корзину: только аудио встречи (стенограмма и итоги остаются) или папку встречи целиком. Сначала — подтверждение.
@@ -144,6 +146,10 @@ public enum MenuModel {
         } else {
             items.append(MenuEntry("Кто это?… (все названы)"))
         }
+        if let s = sessions.first(where: \.hasWordQuestions) {
+            items.append(MenuEntry("Что это за слово?… (\(SessionInfo.prettyName(s.session)), слов: \(s.wordQuestions ?? 0))",
+                                   .words(session: s.session)))
+        }
         items.append(MenuEntry("Открыть папку записей", .openRecordings))
         items.append(.separator)
         items.append(MenuEntry("Настройки…", .settings))
@@ -160,6 +166,7 @@ public enum MenuModel {
         if let mp3 = s.mp3 { children.append(MenuEntry("Открыть запись (mp3)", .open(path: mp3))) }
         children.append(MenuEntry("Показать в Finder", .reveal(path: s.dir)))
         if s.hasUnnamed { children.append(MenuEntry("Кто это?…", .who(session: s.session))) }
+        if s.hasWordQuestions { children.append(MenuEntry(WordText.menu(s.wordQuestions ?? 0), .words(session: s.session))) }
         if s.txt != nil { children += summaryEntries(s) }
         children += removalEntries(s)
         return MenuEntry(s.menuTitle, children: children)

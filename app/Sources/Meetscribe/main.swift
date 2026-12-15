@@ -57,9 +57,14 @@ func selftest() -> Int32 {
         return 1
     }
     print("meetscribe voices list --json: людей \(people.people.count) (имена не печатаю), образцов \(people.people.map(\.samples).reduce(0, +))")
-    let rules = Replacements.parse(snapshot.values["asr.replacements"])
-    print("замены после распознавания: \(rules.count), вариантов \(rules.map(\.from.count).reduce(0, +))")
-    print("термины: \(snapshot.strings("asr.glossary").count) из \(snapshot.limit("glossary_max_terms", default: 0)); менять можно: \(snapshot.editable.joined(separator: ", "))")
+    if let g = snapshot.glossary {
+        print("глоссарий: \(g.exists ? "файл есть" : "файла ещё нет"), \(g.ok ? "читается" : "НЕ ЧИТАЕТСЯ"); терминов \(g.terms), вариантов \(g.aliases), имён \(g.people), исключений \(g.exceptions)")
+    } else {
+        print("глоссарий: движок не отдал сведений")
+    }
+    print("правка по глоссарию: \(snapshot.bool("postprocess.glossary_enabled") ? "включена" : "выключена"), проход языковой модели: \(snapshot.bool("postprocess.llm.enabled") ? "включён" : "выключен")")
+    print("вопросов о словах у последних встреч: \(sessions.prefix(MenuModel.recentLimit).map { $0.wordQuestions ?? 0 }.reduce(0, +))")
+    print("менять можно: \(snapshot.editable.joined(separator: ", "))")
     print("--- меню (движок ждёт встречу) ---")
     let menu = MenuModel.build(status: EngineStatus(state: .idle, autoRecord: snapshot.bool("watch.auto_record")),
                                engineStopped: nil, sessions: sessions,
@@ -78,6 +83,9 @@ MainActor.assumeIsolated {
     }
     if CommandLine.arguments.contains("--selftest-settings") {
         exit(selftestSettings())
+    }
+    if let i = CommandLine.arguments.firstIndex(of: "--selftest-words"), i + 1 < CommandLine.arguments.count {
+        exit(selftestWords(session: CommandLine.arguments[i + 1]))
     }
     let app = NSApplication.shared
     let controller = AppController()

@@ -51,8 +51,11 @@ public struct Notice: Equatable, Sendable {
                               + "в обработку. Если встреча ещё идёт — «Записать сейчас».", session: session)
         case "processing_done":
             let unknown = d["unknown_speakers"]?.int ?? 0
+            let words = d["word_questions"]?.int ?? 0
+            // о словах, в которых программа не уверена, она спрашивает: меню встречи → «Что это за слово?»
+            let ask = words > 0 ? ". Слов под вопросом: \(words) — «Что это за слово?» в меню встречи" : ""
             return Notice(kind: .transcriptReady, title: "Стенограмма готова",
-                          body: message ?? (session ?? ""), session: session, unknownSpeakers: unknown,
+                          body: (message ?? (session ?? "")) + ask, session: session, unknownSpeakers: unknown,
                           txt: d["txt"]?.string)
         case "processing_failed":
             return Notice(kind: .error, title: "Стенограмма не получилась",

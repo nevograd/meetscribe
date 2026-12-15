@@ -19,6 +19,8 @@ public struct SessionInfo: Codable, Equatable, Sendable, Identifiable {
     public var summaryMessage: String?
     /// Сколько места занимает звук встречи (дорожки, mp3, фрагменты); 0 — аудио уже удалено, nil — движок не сообщил.
     public var audioBytes: Int64?
+    /// Сколько слов встречи ждут ответа в окне «Что это за слово?»; nil — движок не сообщил.
+    public var wordQuestions: Int?
 
     public var id: String { session }
 
@@ -30,13 +32,15 @@ public struct SessionInfo: Codable, Equatable, Sendable, Identifiable {
         case summaryState = "summary_state"
         case summaryMessage = "summary_message"
         case audioBytes = "audio_bytes"
+        case wordQuestions = "word_questions"
     }
 
     public init(session: String, dir: String, state: String? = nil, message: String? = nil,
                 unknownSpeakers: Int? = nil, lowSpeechSpeakers: Int? = nil, txt: String? = nil, mp3: String? = nil,
                 app: String? = nil, summaryPath: String? = nil, summaryState: String? = nil, summaryMessage: String? = nil,
-                audioBytes: Int64? = nil) {
+                audioBytes: Int64? = nil, wordQuestions: Int? = nil) {
         self.audioBytes = audioBytes
+        self.wordQuestions = wordQuestions
         self.app = app
         self.summaryPath = summaryPath
         self.summaryState = summaryState
@@ -100,6 +104,9 @@ public struct SessionInfo: Codable, Equatable, Sendable, Identifiable {
 
     /// Есть ли кого называть в окне «Кто это?» (включая спикеров с малой речью — их можно послушать и подписать).
     public var hasUnnamed: Bool { (unknownSpeakers ?? 0) + (lowSpeechSpeakers ?? 0) > 0 && txt != nil }
+
+    /// Есть ли слова, о которых программа хочет спросить («Что это за слово?»).
+    public var hasWordQuestions: Bool { (wordQuestions ?? 0) > 0 && txt != nil }
 }
 
 public struct Clip: Codable, Equatable, Sendable, Identifiable {
@@ -183,7 +190,7 @@ public struct ConfigSnapshot: Codable, Equatable, Sendable {
     }
 
     public func string(_ key: String) -> String { values[key]?.string ?? "" }
-    /// Список строк (например, термины `asr.glossary`).
+    /// Список строк.
     public func strings(_ key: String) -> [String] {
         guard case .array(let items)? = values[key] else { return [] }
         return items.compactMap(\.string)
@@ -191,6 +198,9 @@ public struct ConfigSnapshot: Codable, Equatable, Sendable {
     public func limit(_ key: String, default fallback: Int) -> Int { limits?[key] ?? fallback }
     public func bool(_ key: String) -> Bool { values[key]?.bool ?? false }
     public func int(_ key: String) -> Int { values[key]?.int ?? 0 }
+    /// Глоссарий: где лежит и что в нём; nil — движок старый и о глоссарии не сообщает.
+    public var glossary: GlossaryInfo? { GlossaryInfo.parse(values["glossary"]) }
+    public var llmFix: LlmFixInfo { LlmFixInfo.parse(values["llm_fix"]) }
     /// Приложения для встреч (`values["apps"]`), в порядке настроек.
     public var apps: [MeetingApp] { MeetingApp.parse(values["apps"]) }
 }

@@ -114,6 +114,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--show-who"), i + 1 < args.count { windows.showWho(session: args[i + 1]) }
+        if let i = args.firstIndex(of: "--show-words"), i + 1 < args.count { windows.showWords(session: args[i + 1]) }
         if args.contains("--show-settings") { windows.showSettings() }
     }
 
@@ -311,6 +312,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             control(["resume"])
         case .who(let session):
             windows.showWho(session: session)
+        case .words(let session):
+            windows.showWords(session: session)
         case .summarize(let session, let force):
             // Итоги пишет движок в своей очереди: здесь только заявка (файл в папке встречи).
             log.line("заявка на итоги встречи \(session)" + (force ? " (заново)" : ""))

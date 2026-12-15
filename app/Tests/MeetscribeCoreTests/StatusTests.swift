@@ -36,6 +36,11 @@ import Testing
         let n = try #require(Notice.from(s))
         #expect(n.kind == .transcriptReady && n.unknownSpeakers == 1)
         #expect(n.body.contains("29 реплик") && n.txt == "/r/2026-12-04_1100/2026-12-04_1100.txt")
+        #expect(!n.body.contains("под вопросом"))                 // вопросов о словах нет — про них ни слова
+        let asked = #"{"state":"idle","event":"processing_done","data":{"session":"s","message":"12 реплик","unknown_speakers":0,"word_questions":3,"txt":"/r/s/s.txt"}}"#
+        let status = try #require(EngineStatus.parse(line: asked))
+        let q = try #require(Notice.from(status))
+        #expect(q.body == "12 реплик. Слов под вопросом: 3 — «Что это за слово?» в меню встречи")
     }
 
     @Test func silenceAndErrors() throws {

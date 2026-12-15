@@ -386,15 +386,16 @@ import Testing
         #expect(gone.text == "Модель удалена с диска, освободилось 6,0 ГБ.")
     }
 
-    @Test func configGlossary() throws {
-        let json = #"{"config": "/p/config.toml", "values": {"asr.backend": "whisper_mlx", "asr.glossary": ["Mango", "Нью-Йорк", "8Wave"], "watch.auto_record": true}, "editable": ["asr.backend", "asr.glossary"], "limits": {"glossary_max_terms": 60, "glossary_max_term_len": 40, "glossary_max_chars": 600}}"#
+    @Test func configLimitsAndLists() throws {
+        let json = #"{"config": "/p/config.toml", "values": {"asr.backend": "whisper_mlx", "tags": ["Mango", "Нью-Йорк", "8Wave"], "watch.auto_record": true}, "editable": ["asr.backend"], "limits": {"glossary_max_terms": 60}}"#
         let snap = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(json.utf8))
-        #expect(snap.strings("asr.glossary") == ["Mango", "Нью-Йорк", "8Wave"] && snap.string("asr.backend") == "whisper_mlx")
+        #expect(snap.strings("tags") == ["Mango", "Нью-Йорк", "8Wave"] && snap.string("asr.backend") == "whisper_mlx")
         #expect(snap.strings("asr.backend").isEmpty && snap.strings("нет").isEmpty)
         #expect(snap.limit("glossary_max_terms", default: 1) == 60 && snap.limit("нет", default: 7) == 7)
-        // старый движок без limits — окно всё равно открывается
+        // старый движок без limits и без сведений о глоссарии — окно всё равно открывается
         let old = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(#"{"config": "/p", "values": {}, "editable": []}"#.utf8))
         #expect(old.limits == nil && old.limit("glossary_max_terms", default: 60) == 60)
+        #expect(old.glossary == nil && old.llmFix == LlmFixInfo())
     }
 
     @Test func rawRetentionCaption() {
@@ -404,46 +405,74 @@ import Testing
         #expect(RawRetention.caption(days: 11).contains("11 дней") && RawRetention.caption(days: 21).contains("21 день"))
     }
 
-    @Test func replacementsEdit() throws {
+    @Test func glossarySettings() throws {
         // настоящий вывод `meetscribe config get` (сокращён)
-        let json = #"{"config": "/p/config.toml", "values": {"asr.glossary": ["8Wave"], "asr.replacements": [{"to": "8Wave", "from": ["эйт-вейв", "эйтвэйв"]}, {"to": "апельсин", "from": ["апельсын"]}]}, "editable": ["asr.replacements"], "limits": {"replacements_max_rules": 100, "replacements_max_variants": 20, "replacements_max_len": 40}}"#
+        let json = #"{"config": "/p/config.toml", "values": {"paths.glossary": "../voices/glossary.yaml", "postprocess.glossary_enabled": true, "postprocess.llm.enabled": false, "postprocess.llm.backend": "mlx", "postprocess.llm.model": "", "postprocess.llm.base_url": "http://127.0.0.1:11434/v1", "glossary": {"path": "/p/voices/glossary.yaml", "exists": true, "ok": true, "error": null, "enabled": true, "source": "/p/voices/glossary.yaml", "terms": 13, "aliases": 5, "people": 2, "exceptions": 1}, "llm_fix": {"default_model": "Qwen 9B", "default_model_id": "summary_local", "default_ready": true, "model_ready": null}}, "editable": ["paths.glossary"]}"#
         let snap = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(json.utf8))
-        let list = Replacements.parse(snap.values["asr.replacements"])
-        #expect(list == [Replacement(to: "8Wave", from: ["эйт-вейв", "эйтвэйв"]), Replacement(to: "апельсин", from: ["апельсын"])])
-        #expect(list[0].fromText == "эйт-вейв, эйтвэйв" && Replacements.parse(nil).isEmpty && Replacements.parse(snap.values["asr.glossary"]).isEmpty)
-        func add(_ v: String, _ to: String, rules: Int = 100, variants: Int = 20) -> Result<[Replacement], ReplacementError> {
-            Replacements.adding(variants: v, to: to, list: list, maxRules: rules, maxVariants: variants, maxLength: 40)
-        }
-        #expect(try add(" пеликан,  пиликан ; ", " Pelican ").get().last == Replacement(to: "Pelican", from: ["пеликан", "пиликан"]))
-        // то же правильное написание — варианты добавляются к нему, повторы пропускаются
-        #expect(try add("Эйт вейв, эйвейв", "8Wave").get() == [Replacement(to: "8Wave", from: ["эйт-вейв", "эйтвэйв", "эйвейв"]), list[1]])
-        #expect(add("эйтвэйв", "8Wave") == .failure(.duplicate))
-        #expect(add("", "8Wave") == .failure(.noVariants) && add("эйвейв", "  ") == .failure(.noTarget))
-        #expect(add("Апельсын", "продавец") == .failure(.taken("Апельсын", "апельсин")))
-        #expect(add("сэллер", "Апельсин") == .failure(.caseClash("апельсин")))
-        #expect(add("Papaya", "Papaya") == .failure(.sameAsTarget("Papaya")))
-        #expect(add(String(repeating: "я", count: 41), "X") == .failure(.tooLong(String(repeating: "я", count: 41), 40)))
-        #expect(add("папайя", "Papaya", rules: 2) == .failure(.tooManyRules(2)) && add("эйвейв", "8Wave", variants: 2) == .failure(.tooManyVariants(2)))
-        #expect(Replacements.removing("8Wave", from: list) == [list[1]] && Replacements.removing("нет", from: list) == list)
-        #expect(ReplacementError.taken("апельсын", "апельсин").text == "«апельсын» уже заменяется на «апельсин».")
-        // то, что уйдёт движку
-        let sent = Replacements.json(list)
-        #expect(sent == #"[{"from":["эйт-вейв","эйтвэйв"],"to":"8Wave"},{"from":["апельсын"],"to":"апельсин"}]"# && Replacements.json([]) == "[]")
+        let g = try #require(snap.glossary)
+        #expect(g == GlossaryInfo(path: "/p/voices/glossary.yaml", exists: true, ok: true, terms: 13, aliases: 5, people: 2, exceptions: 1))
+        #expect(g.status == "Терминов: 13, вариантов «как слышится»: 5, имён: 2, исключений: 1.")
+        #expect(snap.bool("postprocess.glossary_enabled") && !snap.bool("postprocess.llm.enabled"))
+        var missing = g
+        missing.exists = false
+        #expect(missing.status.hasPrefix("Файла ещё нет") && missing.status.contains("терминов: 13"))
+        let broken = GlossaryInfo(path: "/p/g.yaml", exists: true, ok: false, error: "g.yaml: термин «A1» записан дважды")
+        #expect(broken.status == "Файл не читается: g.yaml: термин «A1» записан дважды")
+
+        #expect(snap.llmFix == LlmFixInfo(defaultModel: "Qwen 9B", defaultReady: true, modelReady: nil))
+        #expect(LlmFixChoice.current(backend: "mlx", model: "") == .summaryModel)
+        #expect(LlmFixChoice.current(backend: "mlx", model: "org/model-4bit") == .otherModel)
+        #expect(LlmFixChoice.current(backend: "server", model: "") == .server)
+        #expect(snap.llmFix.warning(.summaryModel) == nil && snap.llmFix.warning(.server) == nil)
+        #expect(LlmFixInfo(defaultModel: "Qwen 9B", defaultReady: false).warning(.summaryModel)?.contains("не скачана") == true)
+        #expect(LlmFixInfo(modelReady: false).warning(.otherModel)?.contains("на диске нет") == true)
+        #expect(LlmFixInfo(modelReady: true).warning(.otherModel) == nil)
+    }
+}
+
+@Suite struct WordQuestionsWindow {
+    // настоящий вывод `meetscribe words list --json` на выдуманной встрече (сокращён)
+    static let list = #"{"session": "2026-12-08 11.02 — Планёрка", "dir": "/r/s", "txt": "/r/s/s.txt", "glossary": "/v/glossary.yaml", "glossary_ok": true, "glossary_error": null, "terms": ["8Wave", "Pelican", "walnut", "Матвей"], "questions": [{"id": "волнат", "word": "волната", "forms": ["волната", "Волнату"], "count": 2, "suggestions": [{"term": "walnut", "score": 0.886}], "places": [{"utterance": 1, "time": 1.7, "speaker": "Матвей", "text": "Спросим у волната.", "heard": "волната", "clip": "/r/s/clips/word_1_1.mp3"}, {"utterance": 2, "time": 3725.0, "speaker": "Спикер 1", "text": "Волнату пишем", "heard": "Волнату", "clip": null}]}, {"id": "волнении", "word": "волнении", "forms": ["волнении"], "count": 1, "suggestions": [], "places": []}]}"#
+
+    @Test func questions() throws {
+        let r = try JSONDecoder().decode(WordQuestions.self, from: Data(Self.list.utf8))
+        #expect(r.questions.count == 2 && r.glossaryOk && r.glossaryError == nil && r.terms.count == 4)
+        let q = r.questions[0]
+        #expect(q.id == "волнат" && q.title == "«волната» — 2 раза (ещё: Волнату)")
+        #expect(q.suggestions[0].button == "Это walnut (сходство 89%)")
+        #expect(q.places[0].caption == "00:01, Матвей" && q.places[0].clip == "/r/s/clips/word_1_1.mp3")
+        #expect(q.places[1].caption == "1:02:05, Спикер 1" && q.places[1].clip == nil && q.places[0].id != q.places[1].id)
+        #expect(r.questions[1].title == "«волнении»")
+        #expect(WordText.times(1) == "1 раз" && WordText.times(3) == "3 раза" && WordText.times(12) == "12 раз" && WordText.times(22) == "22 раза")
+        #expect(WordText.places(1) == "1 место" && WordText.places(2) == "2 места" && WordText.places(5) == "5 мест" && WordText.places(11) == "11 мест")
     }
 
-    @Test func glossaryEdit() throws {
-        let list = ["Mango", "Melon"]
-        #expect(try Glossary.adding("  Нью   Йорк ", to: list, maxTerms: 60, maxLength: 40).get() == ["Mango", "Melon", "Нью Йорк"])
-        #expect(Glossary.adding("melon", to: list, maxTerms: 60, maxLength: 40) == .failure(.duplicate("melon")))
-        #expect(Glossary.adding("   ", to: list, maxTerms: 60, maxLength: 40) == .failure(.empty))
-        #expect(Glossary.adding(String(repeating: "я", count: 41), to: list, maxTerms: 60, maxLength: 40) == .failure(.tooLong(40)))
-        #expect(Glossary.adding("UFO", to: list, maxTerms: 2, maxLength: 40) == .failure(.tooMany(2)))
-        #expect(Glossary.removing("Melon", from: list) == ["Mango"] && Glossary.removing("нет", from: list) == list)
-        #expect(GlossaryError.duplicate("melon").text == "«melon» уже есть в списке.")
-        // то, что уйдёт движку: настоящий JSON, кириллица и кавычки целы
-        let sent = Glossary.json(["Нью-Йорк", "Кавычка \"тут\"", "а/б"])
-        let back = try JSONDecoder().decode([String].self, from: Data(sent.utf8))
-        #expect(back == ["Нью-Йорк", "Кавычка \"тут\"", "а/б"] && sent.contains("Нью-Йорк") && Glossary.json([]) == "[]")
+    @Test func answers() throws {
+        func answer(_ json: String) throws -> WordAnswer { try JSONDecoder().decode(WordAnswer.self, from: Data(json.utf8)) }
+        let fixed = try answer(#"{"session": "s", "word": "волната", "action": "fixed", "to": "walnut", "changed": 2, "learned": "волнат", "glossary": "/v/glossary.yaml", "glossary_error": null, "left": 1}"#)
+        #expect(fixed.note == "«волната» → walnut: исправлено в стенограмме (2 места), вариант «волнат» записан в глоссарий" && fixed.left == 1)
+        let person = try answer(#"{"session": "s", "word": "матвэя", "action": "fixed", "to": "Матвей", "changed": 1, "learned": null, "glossary": "/v/g.yaml", "glossary_error": null, "left": 0}"#)
+        #expect(person.note == "«матвэя» → Матвей: исправлено в стенограмме (1 место)")
+        let kept = try answer(#"{"session": "s", "word": "волнении", "action": "kept", "to": null, "changed": 0, "learned": "волнении", "glossary": "/v/g.yaml", "glossary_error": null, "left": 0}"#)
+        #expect(kept.note == "«волнении» — обычное слово: записано в исключения глоссария")
+        let skipped = try answer(#"{"session": "s", "word": "волнении", "action": "skipped", "to": null, "changed": 0, "learned": null, "glossary": "/v/g.yaml", "glossary_error": null, "left": 0}"#)
+        #expect(skipped.note == "«волнении» — пропущено")
+        let failed = try answer(#"{"session": "s", "word": "волната", "action": "fixed", "to": "walnut", "changed": 1, "learned": null, "glossary": "/v/g.yaml", "glossary_error": "g.yaml не читается", "left": 0}"#)
+        #expect(failed.note.hasSuffix("Глоссарий не изменён: g.yaml не читается"))
+    }
+
+    @Test func menuOffersTheWindowOnlyWhenThereAreQuestions() throws {
+        let json = #"[{"session": "2026-12-08 11.02 — Планёрка", "dir": "/r/a", "state": "done", "txt": "/r/a/a.txt", "unknown_speakers": 0, "word_questions": 3}, {"session": "2026-12-07_1000", "dir": "/r/b", "state": "done", "txt": "/r/b/b.txt", "word_questions": 0}, {"session": "2026-12-06_1000", "dir": "/r/c", "state": "done", "txt": "/r/c/c.txt"}]"#
+        let sessions = try JSONDecoder().decode([SessionInfo].self, from: Data(json.utf8))
+        #expect(sessions.map(\.hasWordQuestions) == [true, false, false] && sessions[2].wordQuestions == nil)
+        let items = MenuModel.build(status: EngineStatus(state: .idle), engineStopped: nil, sessions: sessions)
+        let recent = try #require(items.first { $0.title == "Последние встречи" })
+        #expect(recent.children[0].children.first { $0.title == "Что это за слово?… (3)" }?.action == .words(session: "2026-12-08 11.02 — Планёрка"))
+        #expect(!recent.children[1].children.contains { $0.title.hasPrefix("Что это за слово") })
+        #expect(!recent.children[2].children.contains { $0.title.hasPrefix("Что это за слово") })
+        #expect(items.first { $0.title.hasPrefix("Что это за слово?…") }?.title == "Что это за слово?… (08.12.2026 11:02 — Планёрка, слов: 3)")
+        let quiet = MenuModel.build(status: EngineStatus(state: .idle), engineStopped: nil, sessions: Array(sessions.dropFirst()))
+        #expect(!quiet.contains { $0.title.hasPrefix("Что это за слово") })      // вопросов нет — строки в меню нет
     }
 }
 

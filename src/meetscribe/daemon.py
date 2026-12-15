@@ -30,7 +30,8 @@ from .control import Control
 from .jobs import JobRunner, summary_cmd
 from .levels import session_levels, track_sizes
 from .recorder import Recorder
-from .status import SUMMARY_MARKER, SUMMARY_STATE, pending_sessions, read_status, summary_path, write_status
+from .status import (SUMMARY_MARKER, SUMMARY_STATE, pending_sessions, read_status, summary_path, word_questions,
+                     write_status)
 from .util import move_to_trash, now_iso, read_json, write_json_atomic
 from .watcher import Watcher
 from .windows import list_windows, screen_capture_allowed
@@ -285,6 +286,7 @@ def run(cfg: Config, status_json: bool = False) -> int:
                         "session": sd.name, "message": st.get("message", ""),
                         "unknown_speakers": st.get("unknown_speakers", 0),
                         "low_speech_speakers": st.get("low_speech_speakers", 0),
+                        "word_questions": word_questions(sd),     # слова, о которых программа хочет спросить
                         "txt": str(sd / f"{sd.name}.txt"),
                     })
                 else:
