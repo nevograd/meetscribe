@@ -23,6 +23,8 @@ from ..glossary import Glossary
 from ..models import Word
 
 MAX_WINDOW = 3                 # сколько слов подряд может оказаться одним термином («лемон дроп»)
+MIN_EDGE = 3                   # крайнее слово такой группы — не короче (иначе к термину прилипают «и», «в», «на»)
+RUSSIAN_ASK_EXTRA = 0.05       # насколько строже порог вопроса для термина, записанного по-русски
 MIN_STEM = 3                   # после снятия падежного окончания от слова должно остаться не меньше букв
 SUGGESTIONS = 3                # сколько вариантов предлагать в вопросе
 
@@ -134,13 +136,16 @@ class Fixer:
         self.canon = {repl.norm(t.canonical): t.canonical for t in glossary.terms}
         self.known = set(self.canon) | {repl.norm(p) for p in glossary.people}
         self.exceptions = {repl.norm(x) for x in glossary.exceptions}
-        # термины, которые ищутся по созвучию: (запись «как звучит», правильное написание)
-        self.sounds: list[tuple[str, str]] = []
+        # термины, которые ищутся по созвучию: (запись «как звучит», правильное написание, русское ли слово)
+        self.sounds: list[tuple[str, str, bool]] = []
         if self.threshold < 1.0:
             for t in glossary.terms:
-                key = sound_key(t.canonical)
-                if t.fuzzy and len(key) >= self.min_len:
-                    self.sounds.append((key, t.canonical))
+                russian = _cyrillic(t.canonical) and not re.search(r"[A-Za-z]", t.canonical)
+                if not t.fuzzy or sum(ch.isalnum() for ch in t.canonical) < self.min_len:
+                    continue                               # короткие — только точные варианты
+                if russian and t.canonical[-1].lower() not in repl._CONSONANTS:
+                    continue                               # «груша»: падежную форму не восстановить — только варианты
+                self.sounds.append((sound_key(t.canonical), t.canonical, russian))
 
     # -------------------------------------------------------------------------------------------------
     def fix(self, text: str, words: list[Word] | None = None) -> tuple[str, list[dict]]:
@@ -207,6 +212,8 @@ class Fixer:
         norms = [repl.norm(c) for c in cores]
         if any(x in self.exceptions for x in norms):
             return []
+        if n > 1 and min(len(norms[0]), len(norms[-1])) < MIN_EDGE:
+            return []                                      # «апельсин и»: предлог или союз — не часть термина
         joined = " ".join(norms)
         if joined in self.known or any(x in self.known for x in norms):
             return []                                      # уже термин или имя — трогать нечего
@@ -227,11 +234,15 @@ class Fixer:
         for key, ending in variants:
             if len(key) < self.min_len - 1:
                 continue
-            for tkey, term in self.sounds:
+            for tkey, term, russian in self.sounds:
                 if not 0.6 * len(tkey) <= len(key) <= 1.6 * len(tkey):
                     continue
+                if russian and n == 1 and _same_word(norms[0], repl.norm(term)):
+                    continue                               # то же слово в другом падеже — оно написано верно
                 score = similarity(key, tkey) - (0.01 if ending else 0.0)   # при равенстве — без снятия окончания
-                if score >= self.ask and score > best.get(term, (0.0, ""))[0]:
+                # два русских слова чаще похожи случайно («порт» и «торт») — спрашиваем о них реже
+                floor = min(self.ask + RUSSIAN_ASK_EXTRA, self.threshold) if russian else self.ask
+                if score >= floor and score > best.get(term, (0.0, ""))[0]:
                     best[term] = (score, ending)
         return sorted(((s, t, e) for t, (s, e) in best.items()), reverse=True)
 
@@ -276,7 +287,9 @@ class Fixer:
                             "fix": {"from": heard, **cands}})
             else:
                 score, term, ending = cands[0]
-                if score >= self.threshold:
+                if score >= self.threshold and _cased(term, ending, heard) == heard:
+                    out.extend(src)                        # уже написано как надо — правки нет
+                elif score >= self.threshold:
                     new = _cased(term, ending, heard)
                     out.append({"text": lead + new + trail, "time": _join_time(src), "prob": _min_prob(src),
                                 "fix": {"from": heard, "to": new, "term": term, "reason": "fuzzy",
@@ -299,6 +312,11 @@ class Fixer:
         if not any(c.isupper() for c in term) and not _LATIN.search(term):
             return None                                    # русское слово строчными: регистр — дело фразы
         return {"to": term, "term": term, "reason": "case", "score": 1.0, "status": "applied"}
+
+
+def _same_word(word: str, term: str) -> bool:
+    """Слово — это термин в какой-то падежной форме («апельсина» при термине «апельсин»)."""
+    return word == term or (word.startswith(term) and word[len(term):] in repl.ENDINGS)
 
 
 def _core(text: str) -> str:

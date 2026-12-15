@@ -175,6 +175,36 @@ def test_ordinary_words_are_left_alone(text):
     assert fix(text) == (text, [])
 
 
+RUSSIAN = """\
+terms:
+  - canonical: апельсин
+  - canonical: груша
+  - canonical: Juno
+  - canonical: Pelican
+"""
+
+
+@pytest.mark.parametrize("text", [
+    "Купили апельсина, апельсинов и апельсинами закусили.",     # термин в падежах написан верно — не трогаем
+    "Апельсин лежит на столе.",
+    "Взяли грушу, груши и грыша лежит.",                       # русское слово на гласную — только точные варианты
+    "Спросили у джуны про джуно.",                              # короткий термин по созвучию не ищется
+])
+def test_russian_terms_in_case_forms_are_already_right(text):
+    assert gf.Fixer(gloss.loads(RUSSIAN)).fix(text) == (text, [])
+
+
+@pytest.mark.parametrize("heard, written", [
+    ("Купили два апильсина.", "Купили два апельсина."),         # ослышка: окончание остаётся
+    ("Апильсинов нет.", "Апельсинов нет."),
+    ("Взяли апильсин и ушли.", "Взяли апельсин и ушли."),       # союз к термину не прилипает
+    ("Смотрим пеликен и логи.", "Смотрим Pelican и логи."),
+])
+def test_misheard_russian_term_keeps_its_ending(heard, written):
+    new, fixes = gf.Fixer(gloss.loads(RUSSIAN)).fix(heard)
+    assert new == written and [f["status"] for f in fixes] == ["applied"]
+
+
 def test_similar_ordinary_word_is_not_replaced():
     text = "Полковник пришёл в великом волнении."             # «волнении» и walnut похожи на слух, но не настолько
     new, fixes = fix(text)
