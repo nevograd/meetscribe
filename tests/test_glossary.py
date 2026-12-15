@@ -148,6 +148,67 @@ def test_glossary_commands(cfg, tmp_path, capsys):
     assert main(c + ["glossary", "check"]) == 1 and "дважды" in capsys.readouterr().err
 
 
+def test_empty_glossary_file_explains_itself_and_takes_new_terms(tmp_path):
+    p = tmp_path / "glossary.yaml"
+    gloss.write(p, gloss.Glossary())
+    text = p.read_text(encoding="utf-8")
+    assert "# Пример:" in text and "#     - canonical: Pelican" in text and gloss.read(p).terms == []
+    gloss.add_alias(p, "Pelican", "пеликен")                  # пример в комментарии — не запись, его не трогаем
+    assert gloss.read(p).terms == [gloss.Term("Pelican", ("пеликен",))]
+    assert "#     - canonical: Pelican\n#       aliases: [пеликен, пиликан]" in p.read_text(encoding="utf-8")
+
+
+# ---- настройки -------------------------------------------------------------------------------------------
+
+def test_settings_for_glossary_and_llm_go_to_the_personal_file(cfg, tmp_path):
+    from meetscribe.config_edit import ConfigEditError, parse_value, set_value, snapshot, target_file
+    conf = tmp_path / "config.toml"
+    local = tmp_path / "config.local.toml"
+    for key, text in [("postprocess.glossary_enabled", "false"), ("postprocess.llm.enabled", "true"),
+                      ("postprocess.llm.backend", "server"), ("postprocess.llm.model", "pelican-mini"),
+                      ("postprocess.llm.base_url", "http://localhost:1234/v1"), ("paths.glossary", "my/terms.yaml")]:
+        assert target_file(conf, key) == local
+        set_value(conf, key, parse_value(key, text))
+    new = load_config(conf)
+    pp = new.postprocess
+    assert (pp.glossary_enabled, pp.llm.enabled, pp.llm.backend, pp.llm.model, pp.llm.base_url) == \
+        (False, True, "server", "pelican-mini", "http://localhost:1234/v1")
+    assert new.glossary_path == (tmp_path / "my" / "terms.yaml").resolve()
+    assert "[postprocess.llm]" in local.read_text(encoding="utf-8") and "postprocess" not in conf.read_text(encoding="utf-8")
+    set_value(conf, "postprocess.llm.model", "")              # пусто — модель, которой пишутся итоги
+    assert load_config(conf).postprocess.llm.model == ""
+    for key, text in [("postprocess.llm.backend", "cloud"), ("postprocess.llm.base_url", "https://api.example.com/v1"),
+                      ("postprocess.llm.model", "две модели"), ("postprocess.llm.enabled", "может быть")]:
+        with pytest.raises(ConfigEditError):
+            set_value(conf, key, parse_value(key, text))
+    snap = snapshot(conf)
+    assert snap["values"]["postprocess.llm.backend"] == "server" and snap["values"]["postprocess.glossary_enabled"] is False
+    assert snap["values"]["glossary"]["path"] == str(new.glossary_path) and snap["values"]["glossary"]["exists"] is False
+    assert set(snap["values"]["llm_fix"]) == {"default_model", "default_model_id", "default_ready", "model_ready"}
+    assert {"paths.glossary", "postprocess.llm.enabled"} <= set(snap["editable"])
+
+
+def test_glossary_path_must_point_to_a_readable_glossary(cfg, tmp_path):
+    from meetscribe.config_edit import ConfigEditError, set_value, snapshot
+    conf = tmp_path / "config.toml"
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("terms: [{canonical: A1}, {canonical: a1}]", encoding="utf-8")
+    with pytest.raises(ConfigEditError, match="дважды"):
+        set_value(conf, "paths.glossary", str(bad))
+    with pytest.raises(ConfigEditError, match="это папка"):
+        set_value(conf, "paths.glossary", str(tmp_path))
+    good = tmp_path / "good.yaml"
+    good.write_text(YAML, encoding="utf-8")
+    set_value(conf, "paths.glossary", str(good))
+    info = snapshot(conf)["values"]["glossary"]
+    assert (info["exists"], info["ok"], info["terms"], info["aliases"], info["people"]) == (True, True, 7, 4, 2)
+    with pytest.raises(ConfigEditError, match="теперь лежат в глоссарии"):      # прежние ключи уже ничего бы не дали
+        set_value(conf, "asr.glossary", ["Mango"])
+    good.write_text("terms: {", encoding="utf-8")
+    info = snapshot(conf)["values"]["glossary"]
+    assert info["ok"] is False and "good.yaml" in info["error"]
+
+
 # ---- правка реплик ---------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("heard, written", [

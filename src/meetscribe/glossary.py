@@ -38,6 +38,15 @@ HEADER = """\
 #   fuzzy: false — не искать этот термин по созвучию (для коротких слов и слов, похожих на обычные);
 #   people    — имена; exceptions — обычные слова, которые заменять нельзя.
 # Файл личный, в git не попадает. Проверить: meetscribe glossary check
+# Пример:
+#   terms:
+#     - canonical: Pelican
+#       aliases: [пеликен, пиликан]
+#     - canonical: UFO
+#       aliases: [уфо]
+#       fuzzy: false
+#   people: [Матвей, Мария]
+#   exceptions: [манго]
 """
 
 
@@ -184,6 +193,19 @@ def read(path: Path) -> Glossary:
         return loads(text, str(path))
     except GlossaryError as e:
         raise GlossaryError(f"{path.name}: {e}") from e
+
+
+def info(cfg) -> dict:
+    """Состояние глоссария для окна настроек и `meetscribe glossary show`: где лежит, читается ли, сколько в нём."""
+    path = cfg.glossary_path
+    out = {"path": str(path), "exists": path.exists(), "ok": True, "error": None,
+           "enabled": cfg.postprocess.glossary_enabled}
+    try:
+        g = load(cfg)
+        out.update(source=g.source, **g.stats())
+    except GlossaryError as e:
+        out.update(ok=False, error=str(e), source=str(path), terms=0, aliases=0, people=0, exceptions=0)
+    return out
 
 
 def from_settings(terms: list[str], rules: list[dict]) -> Glossary:

@@ -563,27 +563,13 @@ def cmd_bakeoff(cfg: Config, args) -> int:
     return 0
 
 
-def _glossary_info(cfg: Config) -> dict:
-    """Состояние глоссария для окна настроек и для `glossary show`."""
-    from . import glossary as gloss
-    path = cfg.glossary_path
-    info = {"path": str(path), "exists": path.exists(), "ok": True, "error": None,
-            "enabled": cfg.postprocess.glossary_enabled}
-    try:
-        g = gloss.load(cfg)
-        info.update(source=g.source, **g.stats())
-    except gloss.GlossaryError as e:
-        info.update(ok=False, error=str(e), source=str(path), terms=0, aliases=0, people=0, exceptions=0)
-    return info
-
-
 def cmd_glossary(cfg: Config, args) -> int:
     """Глоссарий: показать, проверить, создать, найти варианты по эталону, дописать вариант."""
     from . import glossary as gloss
     from .util import nfc
     path = cfg.glossary_path
     if args.action in ("show", "check"):
-        info = _glossary_info(cfg)
+        info = gloss.info(cfg)
         if args.json:
             print(json.dumps(info, ensure_ascii=False))
         elif not info["ok"]:
@@ -605,7 +591,7 @@ def cmd_glossary(cfg: Config, args) -> int:
         except (gloss.GlossaryError, ValueError, OSError) as e:
             print(f"ошибка: {e}", file=sys.stderr)
             return 1
-        print(json.dumps(_glossary_info(cfg), ensure_ascii=False) if args.json else
+        print(json.dumps(gloss.info(cfg), ensure_ascii=False) if args.json else
               f"создан {path}: терминов {len(g.terms)} (перенесены из настроек)")
         return 0
     if args.action == "add":
@@ -622,7 +608,7 @@ def cmd_glossary(cfg: Config, args) -> int:
         except (gloss.GlossaryError, OSError) as e:
             print(f"ошибка: {e}", file=sys.stderr)
             return 1
-        print(json.dumps(_glossary_info(cfg), ensure_ascii=False) if args.json else f"записано в {path}")
+        print(json.dumps(gloss.info(cfg), ensure_ascii=False) if args.json else f"записано в {path}")
         return 0
     if args.action == "apply":
         return _glossary_apply(cfg, args)

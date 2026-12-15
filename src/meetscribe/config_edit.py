@@ -134,9 +134,44 @@ def _check_replacements(dotted: str, value) -> list[dict]:
         raise ConfigEditError(f"{dotted}: {e}") from e
 
 
+LLM_FIX_BACKENDS = ("mlx", "server")                          # те же, что понимает postprocess/llm_fix.get_backend
+
+
+def _check_llm_backend(dotted: str, value) -> str:
+    value = _check_text(dotted, value)
+    if value not in LLM_FIX_BACKENDS:
+        raise ConfigEditError(f"{dotted}: неизвестный способ {value!r}. Можно: {', '.join(LLM_FIX_BACKENDS)}")
+    return value
+
+
+def _check_llm_model(dotted: str, value) -> str:
+    if not isinstance(value, str):
+        raise ConfigEditError(f"{dotted}: ожидается строка")
+    value = nfc(value.strip())
+    if value and not MODEL_NAME.fullmatch(value) and not Path(value).expanduser().is_dir():
+        raise ConfigEditError(f"{dotted}: имя модели (латинские буквы, цифры и знаки ._:/@[]- без пробелов) "
+                              "или папка модели на диске; пусто — модель, которой пишутся итоги")
+    return value
+
+
+def _check_local_url(dotted: str, value) -> str:
+    from .postprocess.llm_fix import LlmFixError, base_url
+
+    try:
+        return base_url(_check_text(dotted, value))
+    except LlmFixError as e:
+        raise ConfigEditError(f"{dotted}: {e}") from e
+
+
 # ключ -> (тип для разбора текста из командной строки, проверка значения)
 EDITABLE: dict[str, tuple[type, object]] = {
     "paths.recordings": (str, _check_text),
+    "paths.glossary": (str, _check_text),
+    "postprocess.glossary_enabled": (bool, _check_bool),
+    "postprocess.llm.enabled": (bool, _check_bool),
+    "postprocess.llm.backend": (str, _check_llm_backend),
+    "postprocess.llm.model": (str, _check_llm_model),
+    "postprocess.llm.base_url": (str, _check_local_url),
     "speakers.self_name": (str, _check_text),
     "watch.auto_record": (bool, _check_bool),
     "watch.auto_process": (bool, _check_bool),
@@ -159,12 +194,16 @@ EDITABLE: dict[str, tuple[type, object]] = {
 # Папка записей — тоже личное: путь к ней содержит имя пользователя, а config.toml лежит в git.
 # Итоги встречи — выбор владельца этого Mac (в том числе — отдавать ли текст встреч внешней программе или
 # службе и по какому адресу): в общем файле они выключены, включение, способ и подключение записываются в личный.
+# Глоссарий и правка терминов — тоже: путь к файлу содержит имя пользователя, а включать ли проход языковой
+# модели и какой моделью — решает владелец этого Mac.
 LOCAL_KEYS = frozenset({"asr.glossary", "asr.replacements", "speakers.self_name", "paths.recordings",
+                        "paths.glossary", "postprocess.glossary_enabled", "postprocess.llm.enabled",
+                        "postprocess.llm.backend", "postprocess.llm.model", "postprocess.llm.base_url",
                         "summary.enabled", "summary.backend", "summary.claude_model",
                         "summary.openai_model", "summary.openai_base_url",
                         "summary.deepseek_model", "summary.deepseek_base_url"})
 LOCAL_HEADER = ("# Личные настройки этого Mac: перекрывают config.toml по ключам. В git не попадают (.gitignore).\n"
-                "# Термины и словарь замен правятся в настройках приложения, раздел «Термины». Образец — config.local.example.toml.\n")
+                "# Термины лежат в глоссарии — отдельном файле ([paths] glossary). Образец — config.local.example.toml.\n")
 _JSON_EXAMPLE = {"asr.replacements": '[{"to": "8Wave", "from": ["эйт-вейв", "эйтвэйв"]}]'}
 READONLY = ("paths.voices",)
 # Выключатель «записывать встречи в этом приложении»: apps.<имя таблицы>.enabled. Остальное в [apps.<имя>]
@@ -185,7 +224,7 @@ def _spec(dotted: str) -> tuple[type, object]:
 
 def _split(dotted: str) -> tuple[str, str]:
     """«asr.backend» -> («asr», «backend»); «apps.calls.enabled» -> («apps.calls», «enabled»)."""
-    section, key = dotted.rsplit(".", 1) if dotted.startswith("apps.") else dotted.split(".", 1)
+    section, key = dotted.rsplit(".", 1)                    # и «postprocess.llm.enabled» -> («postprocess.llm», …)
     return section, key
 
 
@@ -346,11 +385,40 @@ def check_recordings_dir(path: Path, value: str) -> Path:
     return target
 
 
+def check_glossary_file(path: Path, value: str) -> Path:
+    """Файл глоссария: если он уже есть, должен читаться — иначе правка терминов молча перестала бы работать."""
+    from . import glossary as gloss
+
+    target = (Path(path).resolve().parent / Path(value).expanduser()).resolve()     # так же его читает Config.glossary_path
+    if target.is_dir():
+        raise ConfigEditError(f"paths.glossary: {target} — это папка, а нужен файл (например {target / 'glossary.yaml'})")
+    if target.exists():
+        try:
+            gloss.read(target)
+        except gloss.GlossaryError as e:
+            raise ConfigEditError(f"paths.glossary: {e}") from e
+    return target
+
+
+def _legacy_terms_guard(path: Path, dotted: str) -> None:
+    """Пока файла глоссария нет, термины читаются из настроек; когда он есть, запись в настройки ничего бы не дала."""
+    from .config import load_config
+
+    target = load_config(path).glossary_path
+    if target.exists():
+        raise ConfigEditError(f"{dotted}: термины теперь лежат в глоссарии {target} — правьте его "
+                              "(meetscribe glossary add --term … --alias …)")
+
+
 def set_value(path: Path, dotted: str, value) -> None:
     """Меняет section.key настроек. path — основной config.toml; личные ключи уходят в config.local.toml."""
     value = validate(dotted, value)
     if dotted == "paths.recordings":
         check_recordings_dir(path, value)
+    if dotted == "paths.glossary":
+        check_glossary_file(path, value)
+    if dotted in ("asr.glossary", "asr.replacements"):
+        _legacy_terms_guard(path, dotted)
     m = APP_ENABLED.fullmatch(dotted)
     if m:
         from .config import load_config
@@ -425,10 +493,24 @@ def snapshot(path: Path) -> dict:
     cfg = load_config(path)
     values = {}
     for dotted in list(EDITABLE) + list(READONLY):
-        section, key = dotted.split(".", 1)
-        values[dotted] = getattr(getattr(cfg, section), key)
+        obj = cfg
+        for part in dotted.split("."):
+            obj = getattr(obj, part)
+        values[dotted] = obj
     values["recordings_dir"] = str(cfg.recordings_dir)
     values["voices_path"] = str(cfg.voices_path)
+    # глоссарий: где лежит, читается ли и сколько в нём всего; языковая модель для прохода — есть ли она на диске
+    from . import glossary as gloss
+    from . import modelstore
+    from .postprocess.llm_fix import find_mlx_model
+
+    values["glossary"] = gloss.info(cfg)
+    llm = cfg.postprocess.llm
+    values["llm_fix"] = {
+        "default_model": modelstore.SUMMARY_MODEL.title, "default_model_id": modelstore.SUMMARY_MODEL.id,
+        "default_ready": modelstore.is_downloaded(modelstore.SUMMARY_MODEL),
+        "model_ready": (find_mlx_model(llm.model) is not None) if llm.model and llm.backend == "mlx" else None,
+    }
     # приложения для встреч: окно настроек показывает их и переключает только enabled
     values["apps"] = [{"key": a.key, "name": a.title, "owner_name": a.owner_name, "bundle_id": a.bundle_id,
                        "title_regex": a.title_regex, "exclude_title_regex": a.exclude_title_regex,
