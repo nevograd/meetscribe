@@ -9,8 +9,20 @@
       - canonical: Pelican              # без вариантов: ищется по созвучию (postprocess/glossary_fix.py)
       - canonical: UFO
         fuzzy: false                    # по созвучию не искать, только точные варианты
+      - canonical: Mango
+        aliases:
+          - мэнго
+          - {alias: манго, context_only: true}   # обычное слово: само не заменяется, только по смыслу —
+                                                 # его правит проход языковой модели (если он включён)
     people: [Матвей, Мария]             # имена: на них разрешено править проходу языковой модели
     exceptions: [пеликан]               # обычные слова, которые по созвучию заменять нельзя
+
+Варианты «только по смыслу» можно записать и на весь термин: `context_only: true` (все его варианты) или
+`context_only: [манго]` (перечисленные). Незнакомые ключи файл не ломают — о них говорит `glossary check`.
+
+Дополнения к глоссарию — отдельные файлы того же вида рядом с основным: всё, что начинается так же
+(`glossary.команда.yaml`, `glossary-2.yml`), и всё из папки `glossary.d/`. Термины складываются; у термина,
+который есть в обоих файлах, складываются варианты. Дополнение с ошибкой пропускается, основной файл действует.
 
 Файл личный: в нём рабочие названия и имена коллег, поэтому он лежит вне репозитория, рядом с базой
 голосов (`[paths] glossary`). В репозитории — только выдуманный образец glossary.example.yaml.
@@ -29,13 +41,17 @@ MAX_TERMS = 500
 MAX_PEOPLE = 300
 MAX_EXCEPTIONS = 500
 _KEYS = {"terms", "people", "exceptions"}
-_TERM_KEYS = {"canonical", "aliases", "fuzzy"}
+_TERM_KEYS = {"canonical", "aliases", "alias", "fuzzy", "context_only", "context_aliases"}
+_ALIAS_KEYS = ("alias", "text", "value", "from", "heard")      # как может называться вариант, записанный таблицей
+EXTRA_SUFFIXES = (".yaml", ".yml")
 
 HEADER = """\
 # Глоссарий meetscribe: как писать термины и имена в стенограммах.
 #   canonical — правильное написание;
 #   aliases   — как распознавание пишет это слово на слух (заменяется точно, падежные окончания учитываются);
 #   fuzzy: false — не искать этот термин по созвучию (для коротких слов и слов, похожих на обычные);
+#   context_only: [вариант] — обычные слова, которые значат термин только по смыслу: сами не заменяются,
+#                их правит проход языковой модели;
 #   people    — имена; exceptions — обычные слова, которые заменять нельзя.
 # Файл личный, в git не попадает. Проверить: meetscribe glossary check
 # Пример:
@@ -59,6 +75,8 @@ class Term:
     canonical: str
     aliases: tuple[str, ...] = ()
     fuzzy: bool = True
+    # варианты «только по смыслу» (context_only): обычные слова, которые механически не заменяются
+    context: tuple[str, ...] = ()
 
 
 @dataclass
@@ -67,6 +85,25 @@ class Glossary:
     people: list[str] = field(default_factory=list)
     exceptions: list[str] = field(default_factory=list)
     source: str = ""                      # откуда прочитан: путь к файлу или «настройки»
+    warnings: list[str] = field(default_factory=list)     # что в файлах не так, но работе не мешает
+    files: list[str] = field(default_factory=list)        # дополнения, которые вошли в глоссарий
+
+    def context_map(self) -> dict[str, str]:
+        """Варианты «только по смыслу»: {вариант для сравнения: правильное написание}."""
+        return {repl.norm(a): t.canonical for t in self.terms for a in t.context}
+
+    def with_names(self, names) -> "Glossary":
+        """Тот же глоссарий, к именам которого добавлены участники встречи (их имена — тоже правильные написания)."""
+        seen = {repl.norm(p) for p in self.people}
+        extra = []
+        for name in names or []:
+            name = nfc(" ".join(str(name).split()))
+            if name and repl.norm(name) not in seen:
+                seen.add(repl.norm(name))
+                extra.append(name)
+        if not extra:
+            return self
+        return Glossary(self.terms, self.people + extra, self.exceptions, self.source, self.warnings, self.files)
 
     def __bool__(self) -> bool:
         return bool(self.terms or self.people)
@@ -85,6 +122,9 @@ class Glossary:
     def stats(self) -> dict:
         return {"terms": len(self.terms), "aliases": sum(len(t.aliases) for t in self.terms),
                 "people": len(self.people), "exceptions": len(self.exceptions)}
+
+    def context_count(self) -> int:
+        return sum(len(t.context) for t in self.terms)
 
 
 def _scalar(value, what: str) -> str:
@@ -126,15 +166,63 @@ def _flag(value, what: str) -> bool:
     raise GlossaryError(f"{what}: нужно true или false, а не {value!r}")
 
 
+def _aliases(item: dict, canonical: str, warnings: list[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Варианты термина: (обычные, «только по смыслу»). Вариант — строка или таблица {alias: …, context_only: true}."""
+    what = f"термин «{canonical}», aliases"
+    raw: list = []
+    for key in ("aliases", "alias"):                       # «alias» — частая описка, читается так же
+        value = item.get(key)
+        if value in (None, ""):
+            continue
+        if isinstance(value, (str, dict)):
+            value = [value]
+        if not isinstance(value, list):
+            raise GlossaryError(f"{what}: ожидается список")
+        raw += value
+    plain: list = []
+    context: list = []
+    for entry in raw:
+        if isinstance(entry, dict):
+            key = next((k for k in _ALIAS_KEYS if k in entry), None)
+            if key is None:
+                raise GlossaryError(f"{what}: у варианта-таблицы нужен ключ alias")
+            odd = set(entry) - {key, "context_only"}
+            if odd:
+                warnings.append(f"термин «{canonical}», вариант «{entry[key]}»: ключи "
+                                f"{', '.join(sorted(map(str, odd)))} не используются")
+            (context if _flag(entry.get("context_only", False), f"{what}, context_only") else plain).append(entry[key])
+        else:
+            plain.append(entry)
+    whole = item.get("context_only")
+    if isinstance(whole, list):                            # context_only: [вариант, вариант]
+        context += whole
+    elif whole not in (None, "") and _flag(whole, f"термин «{canonical}», context_only"):
+        context, plain = context + plain, []               # context_only: true — все варианты термина
+    listed = item.get("context_aliases")
+    if listed not in (None, ""):
+        context += listed if isinstance(listed, list) else [listed]
+    context_out = tuple(a for a in _strings(context, f"термин «{canonical}», context_only") if a != canonical)
+    for a in context_out:
+        toks = repl.tokens(a)
+        if not toks or not all(t.isalnum() for t in toks) or len(toks) > repl.MAX_TOKENS:
+            raise GlossaryError(f"термин «{canonical}», вариант «{a}»: допустимы буквы, цифры, пробел и дефис, "
+                                f"не больше {repl.MAX_TOKENS} слов")
+    only = {repl.norm(a) for a in context_out}
+    plain_out = tuple(a for a in _strings(plain, what) if a != canonical and repl.norm(a) not in only)
+    return plain_out, context_out
+
+
 def parse(data, source: str = "") -> Glossary:
-    """Проверяет разобранный YAML и собирает глоссарий. GlossaryError — с указанием, что и где не так."""
+    """Проверяет разобранный YAML и собирает глоссарий. GlossaryError — с указанием, что и где не так.
+    Незнакомые разделы и ключи — не ошибка: о них говорят warnings (файл могут дополнять не только мы)."""
     if data in (None, ""):
         return Glossary(source=source)
     if not isinstance(data, dict):
         raise GlossaryError("в файле ожидаются разделы terms, people, exceptions")
+    warnings: list[str] = []
     unknown = set(data) - _KEYS
     if unknown:
-        raise GlossaryError(f"неизвестные разделы: {', '.join(sorted(map(str, unknown)))} (есть terms, people, exceptions)")
+        warnings.append(f"разделы {', '.join(sorted(map(str, unknown)))} не используются (есть terms, people, exceptions)")
     raw_terms = data.get("terms") or []
     if not isinstance(raw_terms, list):
         raise GlossaryError("terms: ожидается список")
@@ -148,23 +236,77 @@ def parse(data, source: str = "") -> Glossary:
         canonical = _scalar(item["canonical"], f"terms, запись {i}, canonical")
         extra = set(item) - _TERM_KEYS
         if extra:
-            raise GlossaryError(f"термин «{canonical}»: неизвестные ключи {', '.join(sorted(map(str, extra)))}")
+            warnings.append(f"термин «{canonical}»: ключи {', '.join(sorted(map(str, extra)))} не используются")
         key = repl.norm(canonical)
         if key in seen:
             raise GlossaryError(f"термин «{canonical}» записан дважды (второй раз — запись {i})")
         seen[key] = canonical
-        aliases = tuple(a for a in _strings(item.get("aliases"), f"термин «{canonical}», aliases") if a != canonical)
-        terms.append(Term(canonical, aliases, _flag(item.get("fuzzy", True), f"термин «{canonical}», fuzzy")))
+        aliases, context = _aliases(item, canonical, warnings)
+        terms.append(Term(canonical, aliases, _flag(item.get("fuzzy", True), f"термин «{canonical}», fuzzy"), context))
     if len(terms) > MAX_TERMS:
         raise GlossaryError(f"терминов {len(terms)}, а можно не больше {MAX_TERMS}")
-    out = Glossary(terms, _strings(data.get("people"), "people"), _strings(data.get("exceptions"), "exceptions"), source)
+    out = Glossary(terms, _strings(data.get("people"), "people"), _strings(data.get("exceptions"), "exceptions"),
+                   source, warnings)
     if len(out.people) > MAX_PEOPLE or len(out.exceptions) > MAX_EXCEPTIONS:
         raise GlossaryError(f"слишком длинный список: имён не больше {MAX_PEOPLE}, исключений — {MAX_EXCEPTIONS}")
+    _validate(out)
+    return out
+
+
+def _validate(glossary: Glossary) -> None:
     try:
         # один вариант у двух терминов, вариант, равный чужому термину, слишком короткий вариант — всё ловится здесь
-        repl.normalize(out.rules(), max_rules=MAX_TERMS)
+        repl.normalize(glossary.rules(), max_rules=MAX_TERMS)
     except repl.ReplacementError as e:
         raise GlossaryError(str(e)) from e
+
+
+def merge(base: Glossary, extra: Glossary) -> Glossary:
+    """Основной глоссарий с дополнением: новые термины добавляются, у общих складываются варианты.
+    GlossaryError — если вместе они противоречат друг другу (один вариант у двух терминов)."""
+    terms = list(base.terms)
+    index = {repl.norm(t.canonical): i for i, t in enumerate(terms)}
+    for t in extra.terms:
+        i = index.get(repl.norm(t.canonical))
+        if i is None:
+            index[repl.norm(t.canonical)] = len(terms)
+            terms.append(t)
+            continue
+        old = terms[i]
+        context = old.context + tuple(a for a in t.context if repl.norm(a) not in {repl.norm(x) for x in old.context})
+        only = {repl.norm(a) for a in context}
+        aliases = tuple(a for a in old.aliases + tuple(a for a in t.aliases
+                                                       if repl.norm(a) not in {repl.norm(x) for x in old.aliases})
+                        if repl.norm(a) not in only and a != old.canonical)
+        terms[i] = Term(old.canonical, aliases, old.fuzzy and t.fuzzy, context)
+
+    def union(a: list[str], b: list[str]) -> list[str]:
+        seen = {repl.norm(x) for x in a}
+        return a + [x for x in b if repl.norm(x) not in seen]
+
+    out = Glossary(terms, union(base.people, extra.people), union(base.exceptions, extra.exceptions), base.source,
+                   base.warnings + extra.warnings, base.files)
+    if len(out.terms) > MAX_TERMS or len(out.people) > MAX_PEOPLE or len(out.exceptions) > MAX_EXCEPTIONS:
+        raise GlossaryError(f"вместе с дополнением слишком много записей (терминов не больше {MAX_TERMS})")
+    _validate(out)
+    return out
+
+
+def extra_files(path: Path) -> list[Path]:
+    """Дополнения к глоссарию: файлы рядом с основным, чьё имя начинается так же («glossary.команда.yaml»,
+    «glossary-2.yml»), и всё из папки «glossary.d». Образцы (.example) и резервные копии не считаются."""
+    path = Path(path)
+    out: list[Path] = []
+    try:
+        near = sorted(p for p in path.parent.iterdir() if p.name.startswith(path.stem) and p != path)
+    except OSError:
+        near = []
+    for p in near:
+        if p.is_file() and p.suffix.lower() in EXTRA_SUFFIXES and ".example" not in p.name:
+            out.append(p)
+    folder = path.parent / f"{path.stem}.d"
+    if folder.is_dir():
+        out += sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in EXTRA_SUFFIXES)
     return out
 
 
@@ -202,9 +344,10 @@ def info(cfg) -> dict:
            "enabled": cfg.postprocess.glossary_enabled}
     try:
         g = load(cfg)
-        out.update(source=g.source, **g.stats())
+        out.update(source=g.source, **g.stats(), context=g.context_count(), files=g.files, warnings=g.warnings)
     except GlossaryError as e:
-        out.update(ok=False, error=str(e), source=str(path), terms=0, aliases=0, people=0, exceptions=0)
+        out.update(ok=False, error=str(e), source=str(path), terms=0, aliases=0, people=0, exceptions=0,
+                   context=0, files=[], warnings=[])
     return out
 
 
@@ -219,14 +362,24 @@ def from_settings(terms: list[str], rules: list[dict]) -> Glossary:
 
 
 def load(cfg) -> Glossary:
-    """Глоссарий этого Mac: файл `[paths] glossary`, а пока его нет — старые настройки [asr]."""
+    """Глоссарий этого Mac: файл `[paths] glossary` (а пока его нет — старые настройки [asr]) и дополнения к нему
+    (extra_files). Ошибка в основном файле — GlossaryError; дополнение с ошибкой пропускается с предупреждением."""
     path = cfg.glossary_path
     if path.exists():
-        return read(path)
-    try:
-        return from_settings(cfg.asr.glossary, cfg.asr.replacements)
-    except repl.ReplacementError as e:
-        raise GlossaryError(f"словарь замен в настройках: {e}") from e
+        out = read(path)
+    else:
+        try:
+            out = from_settings(cfg.asr.glossary, cfg.asr.replacements)
+        except repl.ReplacementError as e:
+            raise GlossaryError(f"словарь замен в настройках: {e}") from e
+    for extra in extra_files(path):
+        try:
+            out = merge(out, read(extra))
+            out.files.append(str(extra))
+        except GlossaryError as e:
+            text = str(e)
+            out.warnings.append(f"дополнение пропущено — {text if text.startswith(extra.name) else f'{extra.name}: {text}'}")
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -252,6 +405,8 @@ def _term_lines(term: Term) -> list[str]:
         lines.append(f"    aliases: {_flow(term.aliases)}")
     if not term.fuzzy:
         lines.append("    fuzzy: false")
+    if term.context:
+        lines.append(f"    context_only: {_flow(term.context)}")
     return lines
 
 

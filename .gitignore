@@ -32,8 +32,17 @@ tests/fixtures/
 bench/
 glossary.yaml
 glossary.yaml.bak
+glossary.*.yaml
+!glossary.example.yaml
+!glossary.*.example.yaml
+glossary.d/
 *.raw.txt
 *.fixes.json
+# сохранённые шаги обработки (слова встречи, ответы языковой модели), отчёт о качестве стенограммы и разбор
+# итогов — тоже текст встреч
+.stages/
+*.quality.json
+*.report.debug.json
 
 # секреты
 .env

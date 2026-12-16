@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from pathlib import Path
 
 from . import replacements as repl
 from .glossary import Glossary, quote
@@ -141,3 +142,71 @@ def snippet(candidates: list[dict]) -> str:
             lines.append(f"  - canonical: {quote(term)}")
             lines.append("    aliases: [" + ", ".join(quote(f) for f in forms) + "]")
     return "\n".join(lines) + ("\n" if lines else "")
+
+
+# ---- варианты по текстам, которые владелец исправил руками -----------------------------------------------
+
+_STAMP = re.compile(r"(\d{4}-\d{2}-\d{2})(?:[ _T](\d{2})[.:_-]?(\d{2}))?")
+FIXED_SUFFIXES = (".txt", ".md")
+
+
+def _when(name: str) -> tuple[str, str | None] | None:
+    """Дата и время из имени файла или папки: («2026-12-08», «11.02») — время может отсутствовать."""
+    m = _STAMP.search(name)
+    if not m:
+        return None
+    return m.group(1), (f"{m.group(2)}.{m.group(3)}" if m.group(2) else None)
+
+
+def pair_fixed(folder: Path, recordings_dir: Path) -> tuple[list[tuple[Path, Path]], list[str]]:
+    """Какой исправленный текст к какой встрече относится: [(файл, папка встречи)] и заметки о тех, что не подошли.
+
+    Встреча узнаётся по дате и времени в имени файла («2026-12-08 11.02 …», «2026-12-08_1102…»); если в имени
+    только дата, а встреча в этот день одна — по дате.
+    """
+    folder, recordings_dir = Path(folder), Path(recordings_dir)
+    sessions: dict[tuple[str, str | None], list[Path]] = {}
+    if recordings_dir.is_dir():
+        for d in sorted(recordings_dir.iterdir()):
+            when = _when(d.name) if d.is_dir() and not d.name.startswith((".", "_")) else None
+            if when:
+                sessions.setdefault(when, []).append(d)
+                sessions.setdefault((when[0], None), []).append(d)
+    pairs, notes = [], []
+    files = [folder] if folder.is_file() else sorted(p for p in folder.rglob("*") if p.is_file())
+    for f in files:
+        if f.suffix.lower() not in FIXED_SUFFIXES or f.name.startswith("."):
+            continue
+        when = _when(f.name)
+        found = sessions.get(when, []) if when else []
+        if len(found) == 1:
+            pairs.append((f, found[0]))
+        elif not when:
+            notes.append(f"{f.name}: в имени нет даты встречи — пропущен")
+        elif not found:
+            notes.append(f"{f.name}: встречи с такой датой и временем нет — пропущен")
+        else:
+            notes.append(f"{f.name}: в этот день {len(found)} встречи — добавьте в имя время (ЧЧ.ММ)")
+    return pairs, notes
+
+
+def mine_fixed(pairs: list[tuple[list[dict], str]], glossary: Glossary) -> list[dict]:
+    """Кандидаты в варианты по нескольким встречам: pairs — (реплики сырой стенограммы, исправленный текст).
+
+    То же, что mine, по каждой встрече; у кандидата ещё "meetings" — в скольких встречах он нашёлся.
+    Первыми идут те, что повторяются в разных встречах: один раз — возможно, оговорка, три — уже привычка модели.
+    """
+    fixer = Fixer(glossary)
+    total: dict[tuple[str, str], dict] = {}
+    for utterances, fixed_text in pairs:
+        for c in mine(utterances, fixed_text, glossary, fixer):
+            key = (c["term"], c["heard"])
+            if key in total:
+                total[key]["count"] += c["count"]
+                total[key]["meetings"] += 1
+                total[key]["score"] = max(total[key]["score"], c["score"])
+            else:
+                total[key] = {**c, "meetings": 1}
+    out = list(total.values())
+    out.sort(key=lambda c: (-c["meetings"], -c["count"], c["term"].lower(), c["heard"]))
+    return out

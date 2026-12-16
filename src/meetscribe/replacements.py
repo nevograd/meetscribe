@@ -130,14 +130,17 @@ class _Variant:
 class Rules:
     """Словарь, подготовленный к поиску."""
 
-    def __init__(self, rules: list[dict]):
+    def __init__(self, rules: list[dict], exact_max_len: int = 0):
+        """exact_max_len — варианты не длиннее стольких букв совпадают только точно, без падежного окончания
+        (короткий вариант с окончанием слишком часто оказывается другим словом); 0 — как раньше."""
         self.single: dict[str, _Variant] = {}
         self.multi: dict[str, list[_Variant]] = {}
         derived: list[_Variant] = []
         for rule in rules:
             for variant in rule["from"]:
                 toks = tokens(variant)
-                v = _Variant(toks, rule["to"], toks[-1][-1] in _CONSONANTS)
+                v = _Variant(toks, rule["to"],
+                             toks[-1][-1] in _CONSONANTS and sum(len(t) for t in toks) > exact_max_len)
                 if len(toks) == 1:
                     self.single[toks[0]] = v
                 else:
@@ -152,8 +155,8 @@ class Rules:
         return bool(self.single or self.multi)
 
 
-def compile_rules(value, max_rules: int = MAX_RULES) -> Rules:
-    return Rules(normalize(value, max_rules))
+def compile_rules(value, max_rules: int = MAX_RULES, exact_max_len: int = 0) -> Rules:
+    return Rules(normalize(value, max_rules), exact_max_len)
 
 
 def _ending(token: str, stem: str, allowed: bool) -> str | None:

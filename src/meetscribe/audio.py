@@ -17,10 +17,31 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess:
     return p
 
 
-def to_asr_wav(src: Path, dst: Path) -> None:
-    """Любой вход -> WAV 16 кГц, моно, 16 бит."""
-    _run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-ac", "1", "-ar", "16000",
-          "-c:a", "pcm_s16le", str(dst)])
+# Выравнивание громкости для распознавания ([asr] normalize): мягкий срез низких частот (гул, удары по столу)
+# и один из двух способов подтянуть тихую речь. Шум не давится: модели распознавания это чаще вредит.
+#   loudnorm   — общая громкость дорожки приводится к одному уровню (тихая запись целиком становится громче);
+#   dynaudnorm — громкость выравнивается по ходу записи (тихий участник подтягивается к громкому).
+NORMALIZE = {
+    "loudnorm": "highpass=f=70,loudnorm=I=-20:TP=-2:LRA=11",
+    "dynaudnorm": "highpass=f=70,dynaudnorm=f=300:g=15:p=0.9:m=8",
+}
+
+
+def to_asr_wav(src: Path, dst: Path, normalize: str = "off", start_s: float | None = None,
+               length_s: float | None = None) -> None:
+    """Любой вход -> WAV 16 кГц, моно, 16 бит. normalize — выравнивание громкости (NORMALIZE) в этой копии;
+    исходный файл не меняется. start_s и length_s — взять только отрезок (для бенчмарка)."""
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+    if start_s is not None:
+        cmd += ["-ss", f"{max(start_s, 0.0):.2f}"]
+    if length_s is not None:
+        cmd += ["-t", f"{length_s:.2f}"]
+    cmd += ["-i", str(src)]
+    if normalize and normalize != "off":
+        if normalize not in NORMALIZE:
+            raise AudioError(f"неизвестный способ выравнивания громкости {normalize!r}. Есть: {', '.join(NORMALIZE)}")
+        cmd += ["-af", "aformat=channel_layouts=mono," + NORMALIZE[normalize]]
+    _run(cmd + ["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst)])
 
 
 def duration_s(path: Path) -> float:

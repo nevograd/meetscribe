@@ -649,6 +649,7 @@ def test_watch_status_json_process(cfg):
         first = json.loads(p.stdout.readline())
         assert first["event"] == "started" and first["data"]["pid"] == p.pid and first["state"] in ("idle", "error")
         assert {"state", "session", "since", "progress", "message", "paused_until", "auto_record", "ts"} <= set(first)
+        assert first["queue"] == [] and first["meeting"] is None       # очередь и «идёт встреча» — в каждой строке
 
         second = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=20)
         assert second.returncode == 3 and json.loads(second.stdout.splitlines()[-1])["data"]["code"] == "already_running"

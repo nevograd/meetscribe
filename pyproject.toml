@@ -18,7 +18,11 @@ gigaam = ["onnx-asr[cpu,hub]>=0.12"]      # GigaAM v3 в ONNX: без torch и �
 diar = ["pyannote.audio>=4.0", "torch", "numpy", "soundfile"]
 # Итоги встречи локальной языковой моделью (второй способ — внешняя программа, пакетов не требует)
 summary = ["mlx-lm>=0.32; sys_platform == 'darwin' and python_version >= '3.11'"]
-dev = ["pytest>=8"]
+# Сверка текста: нечёткое сравнение строк (итоги с проверкой цитат) и словарь русского языка (обычные слова
+# среди вариантов глоссария, незнакомые слова в отчёте о качестве). Оба пакета работают без сети и без моделей;
+# без них итоги пишутся обычным способом, а незнакомые слова не ищутся.
+text = ["rapidfuzz>=3", "pymorphy3>=2"]
+dev = ["pytest>=8", "rapidfuzz>=3", "pymorphy3>=2"]
 
 [project.scripts]
 meetscribe = "meetscribe.cli:main"

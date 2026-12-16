@@ -5,8 +5,16 @@
 """
 from __future__ import annotations
 
-from . import modelstore
+from . import modelstore, resources
 from .minutes import MinutesError, strip_thinking
+
+# Самый длинный запрос к модели, в токенах. Память модели растёт с длиной запроса (на каждый токен хранится
+# состояние всех слоёв): 20 тысяч токенов — это пик 8,4 ГБ вместо 6,6 (замер 08.12.2026), а на Mac с 16 ГБ
+# рядом ещё система и приложение встреч. Длинный текст делится на части раньше, по числу знаков.
+MAX_PROMPT_TOKENS = 8000
+# Предел кэша освобождённых буферов ускорителя. Без него кэш растёт до предела памяти процесса, и пик модели
+# складывается из весов, контекста и всего, что освобождалось по ходу запросов.
+CACHE_LIMIT_MB = 512
 
 
 class LocalBackend:
@@ -17,6 +25,9 @@ class LocalBackend:
     # 13 минут и пик 8,4 ГБ, но в итогах 8 пунктов и 3 задачи; по частям — 28 минут и 6,6 ГБ, зато 27 пунктов и
     # 11 задач (в образце — 19 и 10). Полнота важнее времени: итоги пишутся в фоне.
     max_chars = 12_000
+    # Столько знаков конспектов частей уходит в последний запрос; больше — конспекты сначала сводятся
+    # (minutes.fit_notes). 15 тысяч знаков русского текста — около 5,5 тысячи токенов.
+    context_chars = 15_000
     # Как модель выбирает слова: для итогов — немного свободы и штраф за повторы; правке терминов
     # (postprocess/llm_fix.py) нужен один и тот же ответ на один и тот же вход — там temp = 0 и без штрафа.
     temp = 0.2
@@ -42,6 +53,12 @@ class LocalBackend:
         if snap is None:
             raise MinutesError(f"локальная модель «{self.spec.title}» не скачана — скачайте её в настройках "
                                f"(раздел «Итоги встречи») или командой meetscribe models download {self.spec.id}")
+        try:
+            import mlx.core as mx  # type: ignore
+
+            mx.set_cache_limit(CACHE_LIMIT_MB * 1024 * 1024)
+        except Exception:  # noqa: BLE001 - предел кэша — экономия памяти, без него модель тоже работает
+            pass
         self._model, self._tokenizer = load(str(snap))
 
     def generate(self, system: str, user: str, max_tokens: int = 2000) -> str:
@@ -54,6 +71,9 @@ class LocalBackend:
             prompt = self._tokenizer.apply_chat_template(messages, add_generation_prompt=True, enable_thinking=False)
         except TypeError:
             prompt = self._tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+        size = len(self._tokenizer.encode(prompt)) if isinstance(prompt, str) else len(prompt)
+        if size > MAX_PROMPT_TOKENS:
+            raise MinutesError(f"запрос к модели слишком длинный: {size} токенов при пределе {MAX_PROMPT_TOKENS}")
         text, last = "", None
         for last in stream_generate(self._model, self._tokenizer, prompt, max_tokens=max_tokens,
                                     sampler=make_sampler(temp=self.temp, top_p=self.top_p),
@@ -66,4 +86,15 @@ class LocalBackend:
                                "generation_tokens": last.generation_tokens,
                                "generation_tps": round(last.generation_tps, 1),
                                "peak_memory_gb": round(last.peak_memory, 2), "finish_reason": last.finish_reason})
+        resources.release()          # кэш буферов между запросами не копится
         return strip_thinking(text)
+
+    def use(self, path: str, model_id: str) -> None:
+        """Писать другой моделью MLX с диска (запасной, поменьше) вместо основной."""
+        self.path, self.model_id = path, model_id
+        self._model = self._tokenizer = None
+
+    def unload(self) -> None:
+        """Убирает модель из памяти (после прохода: дальше в этом процессе она не нужна)."""
+        self._model = self._tokenizer = None
+        resources.release()

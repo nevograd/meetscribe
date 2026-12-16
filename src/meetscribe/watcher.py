@@ -106,10 +106,22 @@ class Watcher:
         self._app: AppCfg | None = None       # приложение, чей звук сейчас пишется
         self._hit_key: str | None = None      # в каком приложении копятся опросы перед стартом
         self._wins: list[WinInfo] = []
+        self._present_polls = 0               # сколько опросов подряд видно окно встречи (в любом приложении)
+        self._quiet_hold = False              # запись остановлена по тишине: окно осталось, но встреча, видимо, кончилась
+        self.apps_open = False                # у приложений для встреч есть хоть одно окно
 
     @property
     def recording(self) -> bool:
         return self.state == "recording"
+
+    @property
+    def meeting_now(self) -> bool:
+        """Идёт встреча — пишется она или нет (пауза автозаписи, «не записывать эту встречу»). По этому признаку
+        движок не начинает тяжёлую обработку. Окно должно продержаться столько же опросов, сколько нужно для
+        начала записи; окно, оставшееся после остановки по тишине, встречей не считается."""
+        if self.state == "recording":
+            return True
+        return self._present_polls >= max(self.cfg.watch.start_after_polls, 1) and not self._quiet_hold
 
     @property
     def current_session(self) -> str | None:
@@ -212,6 +224,7 @@ class Watcher:
             self._set_problem("windows", f"не вижу окна: {e}")
             # команды пользователя выполняем и вслепую
             self._wins = []
+            self._present_polls, self.apps_open = 0, False
             if cmd in ("stop", "discard") and self.state == "recording":
                 self._user_stop(cmd, now)
             elif cmd == "record-now" and self.state == "idle":
@@ -219,6 +232,10 @@ class Watcher:
             return
         self._wins = wins
         app, blind = self._presence(wins, now)
+        self._present_polls = self._present_polls + 1 if app is not None else 0
+        self.apps_open = any(a.owner_name.lower() in w.owner.lower() for a in self.cfg.active_apps for w in wins)
+        if app is None:
+            self._quiet_hold = False
         # во время записи встреча «на месте», только если она в том же приложении, чей звук пишется
         present = app is not None and (self.state != "recording" or self._app is None or app.key == self._app.key)
 
@@ -286,6 +303,7 @@ class Watcher:
         return titles.new_session_name(root, when, titles.calendar_title(root, when))
 
     def _start(self, now: float, manual: bool = False, app: AppCfg | None = None) -> None:
+        self._quiet_hold = False
         app = app or self._pick_app()
         name = self._unique_name()
         try:
@@ -486,6 +504,7 @@ class Watcher:
                  + (f"; окно встречи ещё на месте: {self._describe_windows(still)}" if still else ""))
         self._finish(f"тишина на обеих дорожках {minutes}", now)
         self._hold, self._hold_absent_since = True, None
+        self._quiet_hold = True
         self.notify("meetscribe: запись остановлена", f"Обе дорожки молчат {minutes}")
         self.event("silence_stop", {"session": name, "silent_s": round(silent), "window_left": bool(still)})
         return True

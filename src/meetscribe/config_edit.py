@@ -52,6 +52,45 @@ def _check_bool(dotted: str, value) -> bool:
 RAW_KEEP_MAX_DAYS = 3650
 
 
+SUMMARY_MODES = ("classic", "v2")
+
+
+def _check_summary_mode(dotted: str, value) -> str:
+    value = _check_text(dotted, value)
+    if value not in SUMMARY_MODES:
+        raise ConfigEditError(f"{dotted}: можно classic (обычные итоги) или v2 (каждый пункт проверяется цитатой)")
+    return value
+
+
+NORMALIZE_MODES = ("off", "loudnorm", "dynaudnorm")           # те же, что в audio.NORMALIZE, и «выключено»
+
+
+def _check_normalize(dotted: str, value) -> str:
+    if isinstance(value, bool):                            # выключатель в окне настроек: «вкл» — способ по умолчанию
+        return "dynaudnorm" if value else "off"
+    value = _check_text(dotted, value)
+    if value.lower() in ("true", "false"):                 # то же из командной строки
+        return "dynaudnorm" if value.lower() == "true" else "off"
+    if value not in NORMALIZE_MODES:
+        raise ConfigEditError(f"{dotted}: можно {', '.join(NORMALIZE_MODES)}")
+    return value
+
+
+def _check_share(dotted: str, value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigEditError(f"{dotted}: ожидается число от 0 до 1")
+    if not 0 <= value <= 1:
+        raise ConfigEditError(f"{dotted}: от 0 до 1 (0,7 — это 70%)")
+    return round(float(value), 3)
+
+
+def _check_optional_model(dotted: str, value) -> str:
+    """Имя модели или пустая строка («не задано»)."""
+    if isinstance(value, str) and not value.strip():
+        return ""
+    return _check_model_name(dotted, value)
+
+
 def _check_days(dotted: str, value) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ConfigEditError(f"{dotted}: ожидается целое число дней")
@@ -168,20 +207,26 @@ EDITABLE: dict[str, tuple[type, object]] = {
     "paths.recordings": (str, _check_text),
     "paths.glossary": (str, _check_text),
     "postprocess.glossary_enabled": (bool, _check_bool),
+    "postprocess.glossary_v2": (bool, _check_bool),
     "postprocess.llm.enabled": (bool, _check_bool),
     "postprocess.llm.backend": (str, _check_llm_backend),
     "postprocess.llm.model": (str, _check_llm_model),
     "postprocess.llm.base_url": (str, _check_local_url),
     "speakers.self_name": (str, _check_text),
+    "speakers.weak_voice_threshold": (float, _check_share),
     "watch.auto_record": (bool, _check_bool),
     "watch.auto_process": (bool, _check_bool),
     "output.delete_raw": (bool, _check_bool),
     "output.raw_keep_days": (int, _check_days),
     "asr.backend": (str, _check_backend),
+    "asr.normalize": (str, _check_normalize),
     "asr.glossary": (list, _check_glossary),
     "asr.replacements": (list, _check_replacements),
     "summary.enabled": (bool, _check_bool),
     "summary.backend": (str, _check_summary_backend),
+    "summary.mode": (str, _check_summary_mode),
+    "summary.continuity": (bool, _check_bool),
+    "summary.local_fallback_model": (str, _check_optional_model),
     "summary.claude_model": (str, _check_model_name),
     "summary.openai_model": (str, _check_model_name),
     "summary.openai_base_url": (str, _check_base_url),
@@ -197,7 +242,9 @@ EDITABLE: dict[str, tuple[type, object]] = {
 # Глоссарий и правка терминов — тоже: путь к файлу содержит имя пользователя, а включать ли проход языковой
 # модели и какой моделью — решает владелец этого Mac.
 LOCAL_KEYS = frozenset({"asr.glossary", "asr.replacements", "speakers.self_name", "paths.recordings",
-                        "paths.glossary", "postprocess.glossary_enabled", "postprocess.llm.enabled",
+                        "paths.glossary", "postprocess.glossary_enabled", "postprocess.glossary_v2",
+                        "postprocess.llm.enabled", "speakers.weak_voice_threshold", "asr.normalize",
+                        "summary.mode", "summary.continuity", "summary.local_fallback_model",
                         "postprocess.llm.backend", "postprocess.llm.model", "postprocess.llm.base_url",
                         "summary.enabled", "summary.backend", "summary.claude_model",
                         "summary.openai_model", "summary.openai_base_url",
@@ -254,6 +301,11 @@ def parse_value(dotted: str, text: str):
             return validate(dotted, int(text.strip()))
         except ValueError as e:
             raise ConfigEditError(f"{dotted}: нужно целое число, а не {text!r}") from e
+    if kind is float:
+        try:
+            return validate(dotted, float(text.strip().replace(",", ".")))
+        except ValueError as e:
+            raise ConfigEditError(f"{dotted}: нужно число, а не {text!r}") from e
     if kind is list:
         try:
             value = json.loads(text)
@@ -279,6 +331,8 @@ def _fmt(value, indent: str = "") -> str:
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, float):
+        return repr(round(value, 3))
     if isinstance(value, list) and value and all(isinstance(v, dict) for v in value):
         # список замен: по строке на замену; встроенная таблица TOML обязана уместиться в одну строку
         rows = ["{ " + ", ".join(f"{k} = {_fmt_inline(v[k])}" for k in v) + " }" for v in value]

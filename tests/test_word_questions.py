@@ -176,3 +176,32 @@ def test_words_commands(ready, capsys):
     assert json.loads(capsys.readouterr().out)["left"] == 0
     assert main(c + ["words", "answer", sd.name, "волнении", "--skip"]) == 1 and "вопроса о слове" in capsys.readouterr().err
     assert main(c + ["words", "answer", sd.name]) == 2
+
+
+def test_quality_report_follows_the_transcript(ready, capsys):
+    """Отчёт о качестве появляется вместе со стенограммой, обновляется после ответа о слове и переезжает
+    вместе со встречей при переименовании."""
+    from dataclasses import replace
+
+    from meetscribe import quality, titles
+
+    cfg, sd, conf = ready
+    first = quality.load(sd)
+    assert first and first["session"] == sd.name and first["counts"]["term_candidate"] >= 2
+    asked = {n for n, flags in quality.doubtful(first).items() if "term_candidate" in flags}
+    assert main(conf + ["words", "answer", sd.name, "волнат", "--to=walnut"]) == 0
+    capsys.readouterr()
+    after = quality.load(sd)
+    left = {n for n, flags in quality.doubtful(after).items() if "term_candidate" in flags}
+    assert left < asked                                                     # исправленное слово больше не под вопросом
+    assert main(conf + ["quality", sd.name, "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["counts"] == quality.load(sd)["counts"] and shown["path"].endswith(".quality.json")
+    assert main(conf + ["quality", sd.name]) == 0
+    line = capsys.readouterr().out
+    assert "качество: сомнительных реплик" in line and "волн" not in line.replace(sd.name, "")   # слов встречи на экране нет
+    new = titles.rename(cfg.recordings_dir, sd.name, "Планёрка")
+    moved = cfg.recordings_dir / new
+    assert (moved / f"{new}.quality.json").exists() and quality.load(moved)["session"] == new
+    off = replace(cfg, output=replace(cfg.output, quality_report=False))
+    assert quality.refresh_quietly(moved, off) is None

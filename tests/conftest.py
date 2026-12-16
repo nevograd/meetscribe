@@ -24,6 +24,13 @@ def fake_keychain(tmp_path_factory, monkeypatch):
     return d / "store.json"
 
 
+@pytest.fixture(autouse=True)
+def plenty_of_memory(monkeypatch):
+    """Тесты не зависят от того, сколько памяти свободно на этой машине: тяжёлые шаги не ждут.
+    (Само ожидание проверяется в test_stages.py — там свободная память подставляется явно.)"""
+    monkeypatch.setenv("MEETSCRIBE_FREE_GB", "64")
+
+
 @pytest.fixture
 def cfg(tmp_path):
     (tmp_path / "config.toml").write_text(

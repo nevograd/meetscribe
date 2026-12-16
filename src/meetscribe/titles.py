@@ -250,6 +250,11 @@ def rename(recordings_dir: Path, session: str, title: str | None = None, low_spe
         write_json_atomic(meeting_path, meeting)
         from .render import LOW_SPEECH_S, render_txt
         write_text_atomic(nd / f"{new}.txt", render_txt(meeting, LOW_SPEECH_S if low_speech_s is None else low_speech_s))
+    for extra in (nd / f"{new}.quality.json", nd / f"{new}.report.debug.json"):
+        data = read_json(extra, None)            # отчёты о качестве и об итогах помнят имя встречи
+        if isinstance(data, dict) and data.get("session") == session:
+            data["session"] = new
+            write_json_atomic(extra, data)
     for md in (nd / f"{new}_итоги.md", nd / f"{new}_итоги.md.bak"):
         if md.exists():                          # в подписи итогов — имя файла стенограммы
             text = md.read_text(encoding="utf-8")

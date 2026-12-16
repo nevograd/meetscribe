@@ -247,4 +247,7 @@ def answer(session_dir: Path, cfg, word: str, to: str | None = None, keep: bool 
             except (gloss.GlossaryError, repl.ReplacementError, OSError, ValueError) as e:
                 out["glossary_error"] = str(e)
     out["left"] = _save(session_dir, data)
+    from .. import quality
+
+    quality.refresh_quietly(session_dir, cfg)        # слово больше не под вопросом — отчёт о качестве обновляется
     return out

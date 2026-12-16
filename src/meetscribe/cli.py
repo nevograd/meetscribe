@@ -218,8 +218,66 @@ def cmd_config(cfg: Config, args) -> int:
 
 
 def cmd_process(cfg: Config, args) -> int:
+    from . import stages
     from .pipeline import Pipeline
-    Pipeline(cfg).process(_session_dir(cfg, args.session), force=args.force)
+    try:
+        Pipeline(cfg).process(_session_dir(cfg, args.session), force=args.force or args.fresh, fresh=args.fresh)
+    except stages.Deferred:                          # началась встреча: заявка оставлена, движок повторит
+        return stages.EXIT_DEFERRED
+    return 0
+
+
+def cmd_stage(cfg: Config, args) -> int:
+    """Один тяжёлый шаг обработки отдельным процессом (его запускает `meetscribe process`): распознавание
+    дорожки или диаризация. Результат — в папке встречи, в .stages/; память шага возвращается системе с
+    выходом процесса."""
+    from . import stages
+    from .pipeline import Pipeline
+    stages.exit_with_parent()
+    Pipeline(cfg, log=lambda m: print(m, file=sys.stderr, flush=True)).run_stage(
+        args.kind, Path(args.session), Path(args.wav), args.name, args.key)
+    return 0
+
+
+def cmd_quality(cfg: Config, args) -> int:
+    """Отчёт о качестве стенограммы (<имя>.quality.json): строит заново и показывает числа. Сами слова и
+    реплики — только в файле: текст встреч на экран и в журнал не выводится."""
+    from . import glossary as gloss
+    from . import quality
+    sd = _session_dir(cfg, args.session)
+    try:
+        glossary = gloss.load(cfg)
+    except gloss.GlossaryError as e:
+        print(f"глоссарий не читается ({e}) — отчёт строится без него", file=sys.stderr)
+        glossary = None
+    report = quality.refresh(sd, cfg, glossary)
+    if report is None:
+        print(f"у встречи {sd.name} ещё нет стенограммы", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"session": sd.name, "path": str(quality.path(sd)), "thresholds": report["thresholds"],
+                          "dictionary": report["dictionary"], "counts": report["counts"],
+                          "speakers": report["speakers"]}, ensure_ascii=False))
+    else:
+        print(f"{sd.name}: {quality.summary_line(report)}")
+        print(f"файл: {quality.path(sd)}")
+    return 0
+
+
+def cmd_queue(cfg: Config, args) -> int:
+    """Очередь обработки: что идёт, что ждёт и что отложено — и почему."""
+    from . import jobqueue, resources
+    rep = jobqueue.report(cfg)
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False))
+        return 0
+    free = f"свободно памяти {resources.fmt_gb(rep['free_gb'] * resources.GB)}" if rep["free_gb"] is not None else ""
+    print(("движок работает" if rep["engine"] else "движок не запущен")
+          + (f"; {rep['meeting']} — тяжёлая обработка ждёт" if rep["meeting"] else "") + (f"; {free}" if free else ""))
+    if not rep["queue"]:
+        print("очередь пуста")
+    for item in rep["queue"]:
+        print(jobqueue.describe(item))
     return 0
 
 
@@ -233,10 +291,11 @@ def cmd_summary(cfg: Config, args) -> int:
             return 1
         print(minutes.request(sd, force=args.force))
         return 0
+    from . import stages
     res = minutes.run(sd, cfg, backend=args.backend or None, force=args.force,
                       log=lambda m: print(m, file=sys.stderr, flush=True))
     print(json.dumps(res, ensure_ascii=False))
-    return {"done": 0, "error": 1}.get(res["state"], minutes.EXIT_NOTHING)
+    return {"done": 0, "error": 1, "deferred": stages.EXIT_DEFERRED}.get(res["state"], minutes.EXIT_NOTHING)
 
 
 def cmd_summary_backend(cfg: Config, args) -> int:
@@ -603,7 +662,14 @@ def cmd_glossary(cfg: Config, args) -> int:
         else:
             where = info["path"] if info["exists"] else f"файла {info['path']} ещё нет — глоссарий собран из старых настроек"
             print(f"{where}\nтерминов: {info['terms']}, вариантов: {info['aliases']}, имён: {info['people']}, "
-                  f"исключений: {info['exceptions']}")
+                  f"исключений: {info['exceptions']}"
+                  + (f", вариантов «только по смыслу»: {info['context']}" if info.get("context") else ""))
+            for extra in info.get("files") or []:
+                print(f"дополнение: {extra}")
+            for warning in info.get("warnings") or []:
+                print(f"замечание: {warning}", file=sys.stderr)
+            if args.action == "check":
+                _glossary_review(cfg)
         return 0 if info["ok"] else 1
     if args.action == "init":
         if path.exists() and not args.force:
@@ -640,8 +706,11 @@ def cmd_glossary(cfg: Config, args) -> int:
         return _glossary_apply(cfg, args)
     # mine
     from . import bench, glossary_mine
+    if args.from_fixed:
+        return _glossary_mine_fixed(cfg, args)
     if not args.ref:
-        print("нужен эталон: --ref <текст той же встречи>", file=sys.stderr)
+        print("нужен эталон: --ref <текст той же встречи> или --from-fixed <папка с выверенными текстами>",
+              file=sys.stderr)
         return 2
     try:
         g = gloss.read(Path(args.glossary).expanduser()) if args.glossary else gloss.load(cfg)
@@ -661,6 +730,72 @@ def cmd_glossary(cfg: Config, args) -> int:
     for c in shown:
         marks = ("" if c["known"] else "  [термина нет в глоссарии]") + ("  [уже исправляется]" if c["covered"] else "")
         print(f"{c['count']:>6}  {c['heard']} -> {c['term']}  ({c['score']:.2f}){marks}")
+    snip = glossary_mine.snippet(shown)
+    if snip:
+        print("\nЗаготовка для glossary.yaml (проверьте и вставьте сами — программа глоссарий не меняет):\n" + snip, end="")
+    return 0
+
+
+def _glossary_review(cfg: Config) -> None:
+    """Что в глоссарии поведёт себя иначе с правилами второй очереди ([postprocess] glossary_v2). Слова из
+    глоссария здесь печатаются — это команда владельца в его терминале; в журнал они не идут."""
+    from . import glossary as gloss
+    from .postprocess import glossary_fix
+    try:
+        found = glossary_fix.review(gloss.load(cfg))
+    except gloss.GlossaryError:
+        return
+    state = "включены" if cfg.postprocess.glossary_v2 else "выключены ([postprocess] glossary_v2)"
+    if not found["dictionary"]:
+        print(f"словарь русского языка не установлен ({found['dictionary_problem']}): обычные слова среди "
+              "вариантов не проверяются — uv sync --extra text", file=sys.stderr)
+    if found["common"]:
+        print(f"варианты — обычные слова (с новыми правилами не заменяются; они {state}). Чтобы такое слово правил "
+              "проход языковой модели, пометьте его context_only:")
+        for alias, term in found["common"]:
+            print(f"  {alias} -> {term}")
+    if found["short"]:
+        print(f"короткие варианты (с новыми правилами — только точное совпадение, без падежных окончаний): "
+              + ", ".join(f"{alias} -> {term}" for alias, term in found["short"]))
+
+
+def _glossary_mine_fixed(cfg: Config, args) -> int:
+    """Варианты для глоссария из текстов, которые владелец выверил руками: сырой текст встречи против выверенного.
+    Только показывает: в глоссарий программа ничего не пишет."""
+    from . import bench, glossary as gloss, glossary_mine
+    folder = Path(args.from_fixed).expanduser()
+    if not folder.is_dir():
+        print(f"нет такой папки: {folder}", file=sys.stderr)
+        return 1
+    try:
+        g = gloss.read(Path(args.glossary).expanduser()) if args.glossary else gloss.load(cfg)
+        found, notes = glossary_mine.pair_fixed(folder, cfg.recordings_dir)
+        pairs = []
+        for fixed, session_dir in found:
+            raw = bench.find_transcript(session_dir)       # текст до правок, если он сохранён
+            if raw is None:
+                notes.append(f"{fixed.name}: у встречи ещё нет стенограммы — пропущен")
+                continue
+            pairs.append((bench.load_transcript(raw), fixed.read_text(encoding="utf-8")))
+        cands = glossary_mine.mine_fixed(pairs, g) if pairs else []
+    except (gloss.GlossaryError, bench.BenchError, OSError) as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    shown = [c for c in cands if (args.all or not c["covered"]) and c["score"] >= args.min_score
+             and c["meetings"] >= args.min_meetings]
+    if args.json:
+        print(json.dumps({"meetings": len(pairs), "notes": notes, "candidates": shown}, ensure_ascii=False))
+        return 0
+    print(f"выверенных текстов, для которых нашлась встреча: {len(pairs)}")
+    for note in notes:
+        print(f"  {note}", file=sys.stderr)
+    if not shown:
+        print("новых вариантов не нашлось")
+        return 0
+    print("встреч  раз  как слышится -> как писать  (сходство)")
+    for c in shown:
+        marks = ("" if c["known"] else "  [термина нет в глоссарии]") + ("  [уже исправляется]" if c["covered"] else "")
+        print(f"{c['meetings']:>6}  {c['count']:>3}  {c['heard']} -> {c['term']}  ({c['score']:.2f}){marks}")
     snip = glossary_mine.snippet(shown)
     if snip:
         print("\nЗаготовка для glossary.yaml (проверьте и вставьте сами — программа глоссарий не меняет):\n" + snip, end="")
@@ -722,6 +857,8 @@ def _glossary_apply(cfg: Config, args) -> int:
         postprocess.save_fixes(sd, result)
         write_json_atomic(sd / f"{name}.json", meeting)
         write_text_atomic(sd / f"{name}.txt", render_txt(meeting, thr))
+        from . import quality
+        quality.refresh_quietly(sd, cfg)
     print(json.dumps({"session": name, "dry_run": False, **counts}, ensure_ascii=False))
     return 0
 
@@ -740,10 +877,38 @@ def cmd_bench(cfg: Config, args) -> int:
             audio_path = Path(args.audio).expanduser()
             if not audio_path.exists():
                 audio_path = _session_dir(cfg, args.audio)
-        res = bench.run(cfg, audio_path, Path(args.ref).expanduser(), g, [s for s in args.systems.split(",") if s],
+        systems = [s for s in (args.systems or "").split(",") if s]
+        log = lambda m: print(m, file=sys.stderr, flush=True)  # noqa: E731
+        if not args.ref:                                    # эталона нет — модели сравниваются между собой
+            from . import asrbench
+            if args.protocol:
+                def find(name: str) -> Path:
+                    p = Path(name).expanduser()
+                    for cand in (p, Path(args.protocol).expanduser().parent / name):
+                        if cand.exists():
+                            return cand
+                    from .util import nfc
+                    started = [d for d in cfg.recordings_dir.glob("*") if d.is_dir() and d.name.startswith(nfc(name))]
+                    return started[0] if len(started) == 1 else _session_dir(cfg, name)    # хватает даты и времени
+                plan = asrbench.load_protocol(Path(args.protocol).expanduser(), find)
+                out = cfg.root / "bench" / Path(args.protocol).stem
+            elif audio_path is not None:
+                plan = asrbench.even_plan(audio_path, args.windows, args.window_min * 60.0)
+                out = cfg.root / "bench" / (audio_path.stem if audio_path.is_file() else audio_path.name)
+            else:
+                raise bench.BenchError("нужна запись: --audio <папка встречи или файл> или --protocol <файл>; "
+                                       "с эталоном — ещё и --ref")
+            res = asrbench.run(cfg, plan, g, systems or list(asrbench.DEFAULT_SYSTEMS),
+                               Path(args.out).expanduser() if args.out else out, log=log, fresh=args.fresh)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                print(asrbench.report(res))
+                print(f"\nотчёт: {res['out']} (bench_consensus.csv, bench_distances.csv, samples.md, тексты по окнам)")
+            return 0 if all("error" not in r for r in res["systems"].values()) else 1
+        res = bench.run(cfg, audio_path, Path(args.ref).expanduser(), g, systems or ["gigaam", "gigaam+glossary"],
                         t0, t1, Path(args.hyp).expanduser() if args.hyp else None,
-                        Path(args.out).expanduser() if args.out else None,
-                        log=lambda m: print(m, file=sys.stderr, flush=True))
+                        Path(args.out).expanduser() if args.out else None, log=log)
     except (gloss.GlossaryError, bench.BenchError, ValueError, OSError) as e:
         print(f"ошибка: {e}", file=sys.stderr)
         return 1
@@ -753,6 +918,46 @@ def cmd_bench(cfg: Config, args) -> int:
         print(bench.table(res))
         print(f"\nотчёт: {res['out']} (bench.csv, bench_terms.csv, тексты систем и разбор правок)")
     return 0 if all("error" not in r for r in res["systems"].values()) else 1
+
+
+def cmd_bench_summary(cfg: Config, args) -> int:
+    """Итоги выдуманной встречи обоими режимами: сколько известных пунктов найдено и что лишнее."""
+    from . import sumbench
+    try:
+        out = Path(args.out).expanduser() if args.out else cfg.root / "bench" / "summary"
+        res = sumbench.run(cfg, out, [m for m in (args.modes or "").split(",") if m], args.backend or None, args.words,
+                           log=lambda m: print(m, file=sys.stderr, flush=True))
+    except ValueError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, ensure_ascii=False) if args.json else sumbench.report(res) + f"\n\nотчёт: {out}")
+    return 0 if all("error" not in r for r in res["modes"].values()) else 1
+
+
+def cmd_bench_worker(cfg: Config, args) -> int:
+    """Одна модель бенчмарка в отдельном процессе (его запускает asrbench.py)."""
+    from . import asrbench, stages
+    stages.exit_with_parent()
+    try:
+        asrbench.work_file(cfg, Path(args.task))
+    except Exception as e:  # noqa: BLE001 — причину печатает родитель: одной строкой, без трассировки
+        print(f"{type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_trial(cfg: Config, args) -> int:
+    """Модели-кандидаты для бенчмарка (trial.py): что, откуда и сколько качается; скачивание — явной командой."""
+    from . import trial
+    try:
+        if args.action == "download":
+            trial.download(args.models, log=lambda m: print(m, file=sys.stderr, flush=True))
+        rep = trial.report()
+    except (trial.TrialError, OSError) as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(rep, ensure_ascii=False) if args.json else trial.describe(rep))
+    return 0
 
 
 def cmd_bench_ref(cfg: Config, args) -> int:
@@ -824,8 +1029,24 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_config)
     p = sub.add_parser("process", help="обработать сессию")
     p.add_argument("session")
-    p.add_argument("--force", action="store_true")
+    p.add_argument("--force", action="store_true",
+                   help="заново, даже если стенограмма есть (готовые шаги для того же звука берутся из .stages/)")
+    p.add_argument("--fresh", action="store_true", help="заново и без сохранённых шагов: распознать и разделить спикеров снова")
     p.set_defaults(fn=cmd_process)
+    p = sub.add_parser("stage", help="служебная: один тяжёлый шаг обработки отдельным процессом")
+    p.add_argument("kind", choices=["asr", "diar"])
+    p.add_argument("session", help="папка встречи")
+    p.add_argument("--wav", required=True)
+    p.add_argument("--name", required=True)
+    p.add_argument("--key", required=True)
+    p.set_defaults(fn=cmd_stage)
+    p = sub.add_parser("quality", help="отчёт о качестве стенограммы: неуверенные голоса, слова под вопросом")
+    p.add_argument("session")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_quality)
+    p = sub.add_parser("queue", help="очередь обработки: что идёт, что ждёт, что отложено и почему")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_queue)
     p = sub.add_parser("summary", help="итоги встречи отдельным файлом рядом со стенограммой")
     p.add_argument("session")
     p.add_argument("--backend", default="", choices=["", "claude", "openai", "deepseek", "local"],
@@ -904,6 +1125,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("action", choices=["show", "check", "init", "mine", "add", "apply"])
     p.add_argument("session", nargs="?", help="для mine и apply: встреча (имя или путь)")
     p.add_argument("--ref", help="для mine: эталонный текст той же встречи")
+    p.add_argument("--from-fixed", metavar="ПАПКА",
+                   help="для mine: папка с текстами встреч, выверенными вручную (в имени файла — дата и время встречи)")
+    p.add_argument("--min-meetings", type=int, default=1, help="для mine --from-fixed: вариант встретился не меньше чем в стольких встречах")
     p.add_argument("--hyp", help="для mine: стенограмма файлом (.txt или .json) вместо имени встречи")
     p.add_argument("--glossary", help="для mine: другой файл глоссария")
     p.add_argument("--all", action="store_true", help="для mine: показать и то, что глоссарий уже исправляет")
@@ -916,18 +1140,44 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--force", action="store_true", help="для init: заменить существующий файл (прежний — в .bak)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_glossary)
-    p = sub.add_parser("bench", help="бенчмарк терминов на фрагменте встречи: WER, полнота терминов, ложные замены")
+    p = sub.add_parser("bench", help="бенчмарк распознавания: с эталоном — WER, полнота терминов, ложные замены; "
+                                     "без эталона — оценка по расхождению систем между собой")
     p.add_argument("--audio", help="запись (файл) или встреча (папка или имя): нужна системам, которые распознают заново")
-    p.add_argument("--ref", required=True, help="эталонный текст фрагмента, выверенный вручную")
+    p.add_argument("--ref", help="эталонный текст фрагмента, выверенный вручную; без него — оценка без эталона")
     p.add_argument("--hyp", help="готовая стенограмма (.txt или .json); по умолчанию — из папки встречи")
     p.add_argument("--glossary", help="файл глоссария; по умолчанию — глоссарий из настроек")
-    p.add_argument("--systems", default="gigaam,gigaam+glossary",
-                   help="через запятую: gigaam, gigaam+glossary, gigaam+glossary+llm, whisper_prompt, parakeet")
+    p.add_argument("--systems",
+                   help="через запятую. С эталоном: gigaam, gigaam+glossary, gigaam+glossary+llm, gigaam+norm, "
+                        "whisper_prompt, whisper, parakeet (по умолчанию первые две). Без эталона: "
+                        "<модель>[+glossary][+norm], модели — gigaam, parakeet, whisper и кандидаты из "
+                        "`meetscribe trial` (gigaam_v4_rnnt, gigaam_v4_ctc, у обоих есть _raw; qwen3_asr_0.6b)")
+    p.add_argument("--protocol", help="без эталона: файл .yaml со списком записей и окон (несколько встреч сразу)")
+    p.add_argument("--fresh", action="store_true", help="без эталона: распознать заново, не беря готовое из папки отчёта")
+    p.add_argument("--windows", type=int, default=3, help="без эталона: сколько окон взять по встрече")
+    p.add_argument("--window-min", type=float, default=5.0, help="без эталона: длина окна, минут (обычно 4–6)")
     p.add_argument("--from", dest="start", help="начало фрагмента: 12:30, 1:02:30 или секунды")
     p.add_argument("--to", dest="end", help="конец фрагмента")
     p.add_argument("--out", help="папка отчёта; по умолчанию — bench рядом с эталоном")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_bench)
+    p = sub.add_parser("bench-summary", help="бенчмарк итогов на выдуманной встрече: сколько известных решений и задач "
+                                             "найдено, верны ли исполнитель и срок, что попало лишнего")
+    p.add_argument("--modes", help="режимы через запятую: classic, v2 (по умолчанию оба)")
+    p.add_argument("--backend", choices=["claude", "openai", "deepseek", "local"],
+                   help="кто пишет итоги; по умолчанию — как в настройках")
+    p.add_argument("--words", type=int, default=3600, help="длина встречи в словах")
+    p.add_argument("--out", help="папка отчёта; по умолчанию bench/summary")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_bench_summary)
+
+    p = sub.add_parser("bench-worker", help=argparse.SUPPRESS)
+    p.add_argument("task")
+    p.set_defaults(fn=cmd_bench_worker)
+    p = sub.add_parser("trial", help="модели-кандидаты для бенчмарка: что и откуда качается; download — скачать")
+    p.add_argument("action", nargs="?", choices=["list", "download"], default="list")
+    p.add_argument("models", nargs="*")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_trial)
     p = sub.add_parser("bench-ref", help="черновик эталона для фрагмента: вырезать участок из полного эталона без таймкодов")
     p.add_argument("--ref-full", required=True, help="полный эталонный текст встречи")
     p.add_argument("--hyp", required=True, help="стенограмма той же встречи: файл или имя встречи")

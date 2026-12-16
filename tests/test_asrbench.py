@@ -1,0 +1,225 @@
+"""Сравнение моделей распознавания: протокол окон, кандидаты в своём окружении, термины, прямое сравнение. Без моделей."""
+import csv
+import json
+import os
+import sys
+from collections import Counter
+
+import pytest
+
+from meetscribe import asrbench, trial
+from meetscribe import glossary as gloss
+from meetscribe.bench import BenchError
+from meetscribe.cli import main
+from meetscribe.config import load_config
+from meetscribe.models import Word
+from meetscribe.util import read_json
+
+from test_pipeline_e2e import make_wav
+
+GLOSSARY = "terms:\n  - canonical: Pelican\n    aliases: [пеликен]\n  - canonical: walnut\n    aliases: [волнат]\n"
+TRUTH = "сегодня смотрим Pelican и walnut потом сводим таблицу сортов и пишем отчёт для всех".split()
+
+
+class Asr:
+    """Модель приложения пишет термины на слух и обрывает конец фразы; кандидат пишет их латиницей."""
+
+    def __init__(self, backend):
+        self.backend = backend
+
+    def words(self):
+        w = list(TRUTH)
+        if self.backend == "gigaam":
+            w[2], w[4] = "пеликен", "волнат"
+            w = w[:10]
+        elif self.backend == "parakeet":
+            w[2] = "пеликен"
+        elif self.backend == "whisper_mlx":
+            w[7] = "табличку"
+        return w
+
+    def transcribe(self, wav, hints, language):
+        return [Word(0.5 + i * 0.5, 0.9 + i * 0.5, w) for i, w in enumerate(self.words())]
+
+
+@pytest.fixture
+def talk(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEETSCRIBE_TRIAL", str(tmp_path / "trial"))
+    (tmp_path / "config.toml").write_text('[paths]\nrecordings = "rec"\nvoices = "voices/voices.json"\n', encoding="utf-8")
+    sd = tmp_path / "rec" / "2026-12-03_1530"
+    sd.mkdir(parents=True)
+    make_wav(sd / "system.wav", 60)
+    make_wav(sd / "mic.wav", 60, silent=True)
+    return load_config(tmp_path / "config.toml"), sd
+
+
+def test_system_names():
+    assert asrbench.parse_system("gigaam_v4_ctc_raw") == ("gigaam_v4_ctc_raw", False, False)
+    assert asrbench.parse_system("gigaam_v4_rnnt+glossary+norm") == ("gigaam_v4_rnnt", True, True)
+    for bad in ("gigaam+llm", "gigaam+norm+norm", "gigaam_v5"):
+        with pytest.raises(BenchError, match="неизвестная система"):
+            asrbench.parse_system(bad)
+
+
+def test_protocol_lists_recordings_and_windows(tmp_path):
+    p = tmp_path / "protocol.yaml"
+    p.write_text("recordings:\n  - audio: первая\n    windows: ['10:00-14:00', 1500-1740]\n"
+                 "  - audio: вторая\n    decide: false\n    windows: [[0, 1080]]\n", encoding="utf-8")
+    plan = asrbench.load_protocol(p, lambda name: tmp_path / name)
+    assert plan[0] == {"audio": tmp_path / "первая", "windows": [(600.0, 840.0), (1500.0, 1740.0)], "decide": True}
+    assert plan[1]["windows"] == [(0.0, 1080.0)] and plan[1]["decide"] is False
+    for text, why in (("recordings: []", "список recordings"), ("recordings:\n  - audio: а", "нужны audio и windows"),
+                      ("recordings:\n  - audio: а\n    windows: ['20-10']", "позже начала")):
+        p.write_text(text, encoding="utf-8")
+        with pytest.raises(BenchError, match=why):
+            asrbench.load_protocol(p, lambda name: tmp_path / name)
+
+
+def test_candidate_is_compared_with_the_current_model(talk):
+    cfg, sd = talk
+    plan = [{"audio": sd, "windows": [(0, 20), (20, 40)], "decide": True}, {"audio": sd, "windows": [(40, 60)], "decide": False}]
+    seen = []
+    res = asrbench.run(cfg, plan, gloss.loads(GLOSSARY), ["gigaam", "gigaam_v4_rnnt", "parakeet", "whisper"], cfg.root / "out",
+                       log=lambda m: None, backend_for=lambda c: seen.append(c.backend) or Asr(c.backend))
+    v3, v4 = res["systems"]["gigaam"], res["systems"]["gigaam_v4_rnnt"]
+    assert v4["estimate"]["mean"] < v3["estimate"]["mean"] and v4["model"] == "gigaam_v4"
+    # термины: каждый слышат все — по одному разу в окне, всего 6; модель приложения сама латиницей не пишет ни одного
+    assert v3["terms"]["pool"] == 6 and v3["terms"]["found_before"] == 0 and v3["terms"]["found_after"] == 6
+    assert v3["terms"]["latin_share"] == 0 and v4["terms"]["latin_share"] == 1.0 and v4["terms"]["recall_before"] == 1.0
+    assert v3["terms"]["fixes"] == 6 and v3["terms"]["unconfirmed"] == 0
+    against = res["against"][0]
+    assert against["judges"] == ["parakeet", "whisper"] and against["third"] == "parakeet"
+    assert (against["wins"], against["of"]) == (2, 2)                       # третье окно в счёт не идёт
+    assert against["checks"]["windows"] and against["checks"]["terms"] and against["rule_met"] == against["checks"]["memory"]
+    assert res["samples"]["current_alone"] == 3                             # оборванная фраза видна в каждом окне
+    text = (cfg.root / "out" / "samples.md").read_text(encoding="utf-8")
+    assert "один против двух" in text and "пишем отчет для всех" in text.replace("ё", "е")
+    shown = asrbench.report(res)
+    assert "gigaam_v4_rnnt против gigaam" in shown and "2 из 2 окон" in shown and "одной линии моделей" in shown
+    assert "латиницей сразу" in shown and "отчёт" not in shown              # текста встречи в отчёте для экрана нет
+    rows = list(csv.DictReader(open(cfg.root / "out" / "bench_consensus.csv", encoding="utf-8")))
+    assert [r["system"] for r in rows] == ["gigaam", "gigaam_v4_rnnt", "parakeet", "whisper"] and rows[1]["terms_latin_share"] == "1.0"
+    # повторный прогон берёт готовое, --fresh распознаёт заново
+    seen.clear()
+    asrbench.run(cfg, plan, gloss.loads(GLOSSARY), ["gigaam", "parakeet"], cfg.root / "out", log=lambda m: None,
+                 backend_for=lambda c: seen.append(c.backend) or Asr(c.backend))
+    assert seen == []
+    asrbench.run(cfg, plan, gloss.loads(GLOSSARY), ["gigaam"], cfg.root / "out", log=lambda m: None, fresh=True,
+                 backend_for=lambda c: seen.append(c.backend) or Asr(c.backend))
+    assert seen == ["gigaam"]
+
+
+def test_pool_needs_two_models_and_lonely_fix_is_listed():
+    assert asrbench.pool_terms({"a": Counter(x=3), "b": Counter(x=1, y=2), "c": Counter()}) == Counter(x=1)
+    utts = [{"track": "system", "start": 1.0}, {"track": "mic", "start": 5.0}, {"track": "mic", "start": 0.5}]
+    assert asrbench.in_order(utts) == [2, 1, 0]                             # дорожка за дорожкой, внутри — по времени
+    assert asrbench.duel({"a": ["раз", "два"], "b": ["раз", "три"], "j": ["раз", "два"]}, "a", "b", ["j"]) == 0.5
+
+
+STUB = '''
+import os, sys
+import numpy as np
+class _Vad:
+    def segment_batch(self, waveforms, lens, rate, **kw):
+        assert kw["max_speech_duration_s"] == 20.0
+        return iter([iter([(0, rate), (2 * rate, 5 * rate)])])
+def load_vad(name, providers=None):
+    return _Vad()
+class _Res:
+    def __init__(self, text):
+        self.text, self.tokens = text, [" " + w for w in text.split()]
+        self.timestamps, self.logprobs = [0.1 * (i + 1) for i in range(len(self.tokens))], [0.0] * len(self.tokens)
+class _Asr:
+    def __init__(self, name):
+        self.name = name
+    def with_timestamps(self):
+        return self
+    def recognize(self, sounds, sample_rate):
+        assert sample_rate == 16000 and [len(s) for s in sounds] == [16000, 48000]
+        return [_Res("смотрим Pelican"), _Res("и walnut потом" if "e2e" in self.name else "и волнат потом")]
+def load_model(name, path, providers=None):
+    assert os.environ["HF_HUB_OFFLINE"] == "1" and os.path.isfile(os.path.join(path, "config.json"))
+    return _Asr(name)
+'''
+
+
+def test_candidate_runs_in_its_own_environment(talk, monkeypatch):
+    """Кандидат идёт отдельным процессом своим Python, без сети, по кускам речи, нарезанным как в приложении."""
+    pytest.importorskip("numpy")
+    cfg, sd = talk
+    stub = cfg.root / "stub"
+    stub.mkdir()
+    (stub / "onnx_asr.py").write_text(STUB, encoding="utf-8")
+    py = trial.python()
+    py.parent.mkdir(parents=True)
+    src = os.path.join(os.path.dirname(os.path.dirname(asrbench.__file__)))
+    py.write_text(f'#!/bin/sh\nPYTHONPATH="{stub}:{src}" exec "{sys.executable}" "$@"\n', encoding="utf-8")
+    py.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(py))                         # и нарезка — с подставным пакетом
+    plan = [{"audio": sd, "windows": [(0, 20)], "decide": True}]
+    run = lambda *s: asrbench.run(cfg, plan, gloss.loads(GLOSSARY), list(s), cfg.root / "out", log=lambda m: None)  # noqa: E731
+    assert "не скачана" in run("gigaam_v4_rnnt")["systems"]["gigaam_v4_rnnt"]["error"]
+    c = trial.get("gigaam_v4_rnnt")
+    folder = trial.hub() / "models--istupakov--gigaam-v4-onnx" / "snapshots" / c.revision
+    folder.mkdir(parents=True)
+    for f in c.files:
+        (folder / f).touch()
+    assert trial.snapshot("gigaam_v4_rnnt") == folder and trial.snapshot("gigaam_v4_ctc") is None
+    monkeypatch.setenv("MEETSCRIBE_CONFIG", str(cfg.root / "config.toml"))
+    res = run("gigaam_v4_rnnt", "gigaam_v4_rnnt_raw", "gigaam_v4_ctc")
+    e2e, raw = res["systems"]["gigaam_v4_rnnt"], res["systems"]["gigaam_v4_rnnt_raw"]
+    assert "error" not in e2e, e2e.get("error")
+    assert (e2e["terms"]["latin_written"], raw["terms"]["latin_written"]) == (2, 1) and e2e["run"]["peak_gb"] is not None
+    assert "не скачана" in res["systems"]["gigaam_v4_ctc"]["error"]         # одна модель не срывает остальные
+    saved = next((cfg.root / "out" / "cache").glob("gigaam_v4_rnnt_off_*.json"))
+    first = read_json(saved)["windows"][0]
+    assert first[0]["text"].startswith("смотрим Pelican") and first[-1]["start"] >= 0
+
+
+def test_trial_lists_downloads_and_downloads_only_by_command(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MEETSCRIBE_TRIAL", str(tmp_path / "trial"))
+    (tmp_path / "config.toml").write_text("", encoding="utf-8")
+    conf = ["--config", str(tmp_path / "config.toml")]
+    assert main(conf + ["trial"]) == 0
+    text = capsys.readouterr().out
+    for c in trial.CANDIDATES:
+        assert c.id in text and c.repo in text and len(c.revision) == 40
+    assert "не скачана" in text and "trial download" in text and not (tmp_path / "trial").exists()
+    assert main(conf + ["trial", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["environment_ready"] is False
+    calls = []
+
+    class Done:
+        returncode = 0
+
+    def run(cmd, env=None):
+        calls.append((cmd, env))
+        if cmd[1] == "venv":
+            trial.python().parent.mkdir(parents=True)
+            trial.python().touch()
+        elif env is not None:
+            d = trial.hub() / ("models--" + cmd[3].replace("/", "--")) / "snapshots" / cmd[4]
+            d.mkdir(parents=True, exist_ok=True)
+            for f in cmd[6:]:
+                (d / f).touch()
+        return Done()
+
+    monkeypatch.setattr(trial.shutil, "which", lambda name: "/bin/uv")
+    trial.download(["gigaam_v4_ctc"], log=lambda m: None, run=run)
+    assert [c[0][1] for c in calls[:2]] == ["venv", "pip"] and len(calls) == 3
+    assert calls[2][0][4] == trial.get("gigaam_v4_ctc").revision and calls[2][1]["HF_HUB_CACHE"] == str(trial.hub())
+    assert trial.snapshot("gigaam_v4_ctc") and trial.snapshot("gigaam_v4_rnnt") is None
+    trial.download(["gigaam_v4_ctc"], log=lambda m: None, run=run)          # второй раз качать нечего
+    assert len(calls) == 3
+    with pytest.raises(trial.TrialError, match="неизвестная модель"):
+        trial.download(["другая"], run=run)
+    with pytest.raises(trial.TrialError, match="не названо"):
+        trial.download([], run=run)
+
+
+def test_words_of_a_segment_are_spread_over_its_time():
+    from meetscribe.asr.qwen3 import spread_words
+
+    w = spread_words("раз дваа", 10.0, 19.0)
+    assert [x.text for x in w] == ["раз", "дваа"] and w[0].start == 10.0 and w[1].start == 14.0 and w[1].end == 19.0
+    assert spread_words("", 0, 5) == []

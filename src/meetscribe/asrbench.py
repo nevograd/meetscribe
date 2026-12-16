@@ -1,0 +1,642 @@
+"""Сравнение моделей распознавания без эталона: на одних и тех же окнах встреч, по расхождению их текстов.
+
+    meetscribe bench --audio <папка встречи> --systems gigaam,gigaam+glossary,gigaam+norm,parakeet,whisper
+    meetscribe bench --protocol tests/fixtures/protocol.yaml
+
+Система — это модель и то, что с ней сделано: `<модель>[+glossary][+norm]`. Модели: gigaam (v3, модель приложения),
+parakeet, whisper и кандидаты из trial.py — gigaam_v4_rnnt, gigaam_v4_ctc (у обоих есть вариант _raw, «сырой»
+вывод без пунктуации) и qwen3_asr_0.6b. +glossary — после правки по глоссарию, +norm — по копии звука с
+выровненной громкостью.
+
+Как устроен прогон:
+  • каждая модель работает в отдельном процессе, по одной: память возвращается системе, пик виден точно; кандидаты —
+    в своём окружении (trial.py). Во время встречи прогон ждёт, как и обычная обработка;
+  • кандидаты получают те же куски речи, на которые запись режет приложение (VAD, до 20 с);
+  • готовые окна сохраняются в папке отчёта: прерванный прогон продолжается, а не начинается заново.
+
+Что считается (всё по словам после нормализации, дорожки встречи — каждая отдельно):
+  • оценка ошибки каждой системы по расхождениям с остальными (consensus.py) — среднее и разброс по окнам;
+  • прямое сравнение кандидата с моделью приложения: кто ближе к остальным моделям как к судьям;
+  • термины глоссария: сколько нашлось до и после правки от общего счёта (сколько раз термин слышат хотя бы две
+    модели), какая доля сразу написана латиницей, какие замены не подтверждает ни одна другая модель;
+  • скорость и пик памяти.
+Реплики, где модели разошлись сильнее всего, выписываются в samples.md — судить по ним человеку, со звуком.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
+from typing import Callable
+
+from . import audio, consensus, postprocess, resources, stages, trial
+from .bench import BenchError, _grid, norm_mode, occurrences, sources, term_tokens
+from .config import Config
+from .glossary import Glossary
+from .merge import build_utterances, drop_hallucinations, merge_tracks
+from .render import fmt_ts
+from .textalign import align_long, parse_time, tokens
+from .util import read_json, write_json_atomic, write_text_atomic
+
+# модель в имени системы -> (бэкенд распознавания, семейство). Варианты одной модели в уравнения вместе не идут.
+BASES = {
+    "gigaam": ("gigaam", "gigaam"),
+    "gigaam_v4_rnnt": ("gigaam_v4_rnnt", "gigaam_v4"), "gigaam_v4_rnnt_raw": ("gigaam_v4_rnnt_raw", "gigaam_v4"),
+    "gigaam_v4_ctc": ("gigaam_v4_ctc", "gigaam_v4"), "gigaam_v4_ctc_raw": ("gigaam_v4_ctc_raw", "gigaam_v4"),
+    "parakeet": ("parakeet", "parakeet"),
+    "qwen3_asr_0.6b": ("qwen3_asr_0.6b", "qwen3_asr"),
+    "whisper": ("whisper_mlx", "whisper"),
+}
+DEFAULT_SYSTEMS = ("gigaam", "gigaam+glossary", "gigaam+norm", "parakeet", "whisper")
+CURRENT = "gigaam"                      # модель приложения: с ней сравнивают кандидатов
+WIN_SHARE = 5 / 8                       # правило решения: кандидат лучше хотя бы в 5 окнах из 8
+MAX_PEAK_GB = 6.0                       # потолок памяти для любой модели конвейера
+SAMPLES = 10
+RELATED = ("  • v3 и v4 одной линии моделей учились на похожих данных: часть ошибок у них общая, и друг друга они",
+           "    «подтверждают» чаще, чем независимые модели — смотрите и прямое сравнение при других судьях;",
+           "  • «сырой» вывод пишет числа словами, а e2e — цифрами: часть расхождения с ним — отсюда.")
+
+
+def parse_system(name: str) -> tuple[str, bool, bool]:
+    """«gigaam+glossary+norm» -> (модель, после глоссария?, выровнена громкость?)."""
+    base, *extra = name.split("+")
+    if base not in BASES or any(x not in ("glossary", "norm") for x in extra) or len(set(extra)) != len(extra):
+        raise BenchError(f"неизвестная система {name!r}. Модели: {', '.join(BASES)}; к ним можно добавить +glossary и +norm")
+    return base, "glossary" in extra, "norm" in extra
+
+
+# ---- что распознавать -----------------------------------------------------------------------------------
+
+def _window(value) -> tuple[float, float]:
+    if isinstance(value, str) and "-" in value:
+        value = value.split("-", 1)
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise BenchError(f"окно {value!r}: нужно «начало-конец» — секунды или мм:сс")
+    a, b = (float(v) if isinstance(v, (int, float)) else parse_time(str(v)) for v in value)
+    if not 0 <= a < b:
+        raise BenchError(f"окно {value!r}: конец должен быть позже начала")
+    return a, b
+
+
+def load_protocol(path: Path, find: Callable[[str], Path]) -> list[dict]:
+    """Протокол проверки: {"recordings": [{"audio": <встреча, папка или файл>, "windows": ["600-840", …]}]}.
+
+    У записи может стоять `decide: false` — её окна показываются, но в счёт «лучше в N окнах» не идут."""
+    import yaml
+
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    items = data.get("recordings") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not items:
+        raise BenchError(f"{path}: нужен список recordings с полями audio и windows")
+    plan = []
+    for k, item in enumerate(items, 1):
+        if not isinstance(item, dict) or not item.get("audio") or not item.get("windows"):
+            raise BenchError(f"{path}: запись {k} — нужны audio и windows")
+        plan.append({"audio": find(str(item["audio"])), "windows": [_window(w) for w in item["windows"]],
+                     "decide": bool(item.get("decide", True))})
+    return plan
+
+
+def even_plan(audio_path: Path, count: int, length_s: float) -> list[dict]:
+    """Окна поровну по одной встрече."""
+    duration = max((audio.duration_s(f) for f in sources(audio_path)), default=0.0)
+    wins = consensus.windows(duration, count, length_s)
+    if not wins:
+        raise BenchError("запись пуста")
+    return [{"audio": Path(audio_path), "windows": wins, "decide": True}]
+
+
+# ---- распознавание одной моделью --------------------------------------------------------------------------
+
+def recognize(cfg: Config, backend: str, normalize: str, jobs: list[dict], segments: dict | None = None,
+              asr=None, log: Callable[[str], None] = print) -> dict:
+    """Распознаёт окна одной моделью. jobs — [{"files": [...], "a": с, "b": с}]; segments — готовые куски речи
+    {"<окно>:<дорожка>": [[начало, конец], …]} для моделей, у которых своей нарезки нет."""
+    t0 = time.monotonic()
+    if asr is None:
+        from .asr import get_backend
+        asr = get_backend(replace(cfg.asr, backend=backend))
+    if hasattr(asr, "load"):
+        asr.load()
+    load_s = time.monotonic() - t0
+    work = Path(tempfile.mkdtemp(prefix="meetscribe-bench-"))
+    out, spent, sound = [], 0.0, 0.0
+    try:
+        for i, job in enumerate(jobs):
+            log(f"{backend}: окно {i + 1} из {len(jobs)} ({fmt_ts(job['a'])}–{fmt_ts(job['b'])})")
+            tracks = []
+            for src in map(Path, job["files"]):
+                wav = cut_track(cfg, src, work / f"{src.stem}_{backend}.wav", job, normalize)
+                if wav is None:
+                    continue                                 # пустая дорожка (мёртвый микрофон) — как в конвейере
+                sound += audio.duration_s(wav)
+                t1 = time.monotonic()
+                ready = (segments or {}).get(f"{i}:{src.stem}")
+                if ready is not None and hasattr(asr, "transcribe_segments"):
+                    words = asr.transcribe_segments(wav, [tuple(x) for x in ready])
+                else:
+                    words = asr.transcribe(wav, [], cfg.asr.language)
+                spent += time.monotonic() - t1
+                tracks.append(build_utterances([(w, "S") for w in words], src.stem, cfg.output.utterance_gap_s))
+            utts = drop_hallucinations(merge_tracks(*tracks), cfg.asr.hallucination_patterns)
+            out.append([{"start": round(u.start + job["a"], 2), "end": round(u.end + job["a"], 2), "text": u.text,
+                         "track": u.track} for u in utts])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return {"backend": backend, "model": getattr(asr, "model_id", backend), "normalize": normalize, "windows": out,
+            "load_s": round(load_s, 1), "recognize_s": round(spent, 1), "sound_s": round(sound, 1),
+            "truncated": getattr(asr, "truncated", 0), "peak_gb": resources.gb(resources.peak_bytes())}
+
+
+def cut_track(cfg: Config, src: Path, wav: Path, job: dict, normalize: str) -> Path | None:
+    """Кусок дорожки в формате для распознавания или None, если дорожка в этом окне пуста."""
+    length = job["b"] - job["a"]
+    audio.to_asr_wav(src, wav, start_s=job["a"], length_s=length)
+    if audio.max_volume_db(wav) < cfg.asr.min_track_db:
+        return None
+    if normalize != "off":
+        audio.to_asr_wav(src, wav, normalize, start_s=job["a"], length_s=length)
+    return wav
+
+
+def cut_speech(cfg: Config, normalize: str, jobs: list[dict]) -> dict:
+    """Куски речи каждого окна — те, на которые запись режет приложение."""
+    from .asr.gigaam import speech_segments
+
+    work = Path(tempfile.mkdtemp(prefix="meetscribe-bench-"))
+    out = {}
+    try:
+        for i, job in enumerate(jobs):
+            for src in map(Path, job["files"]):
+                wav = cut_track(cfg, src, work / f"{src.stem}.wav", job, normalize)
+                if wav is not None:
+                    out[f"{i}:{src.stem}"] = [[round(a, 3), round(b, 3)] for a, b in speech_segments(wav)]
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return {"segments": out}
+
+
+def work_file(cfg: Config, path: Path) -> None:
+    """Тело дочернего процесса (`meetscribe bench-worker <файл>`): прочитать задание, записать результат."""
+    job = json.loads(Path(path).read_text(encoding="utf-8"))
+    if job["kind"] == "segments":
+        result = cut_speech(cfg, job["normalize"], job["jobs"])
+    else:
+        result = recognize(cfg, job["backend"], job["normalize"], job["jobs"], job.get("segments"),
+                           log=lambda m: print(m, file=sys.stderr, flush=True))
+    write_json_atomic(Path(job["out"]), result)
+
+
+def _child(job: dict, folder: Path) -> dict:
+    """Запускает задание отдельным процессом: кандидатов — в их окружении, остальных — в нашем. В сеть не ходят."""
+    folder.mkdir(parents=True, exist_ok=True)
+    task, out = folder / "task.json", folder / "result.json"
+    out.unlink(missing_ok=True)
+    write_json_atomic(task, {**job, "out": str(out)})
+    python, env = sys.executable, {**os.environ, "HF_HUB_OFFLINE": "1"}
+    if trial.is_candidate(job.get("backend", "")):
+        if not trial.python().exists():
+            raise BenchError(f"{job['backend']}: модель не скачана (meetscribe trial)")
+        python, env = str(trial.python()), trial.environment()
+    proc = subprocess.Popen([python, "-m", "meetscribe", "bench-worker", str(task)], stdin=subprocess.DEVNULL, env=env,
+                            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    tail: list[str] = []
+    try:
+        for line in proc.stderr:
+            if re.match(r"\S+: окно \d+ из ", line):
+                print("  " + line.rstrip(), file=sys.stderr, flush=True)
+            else:
+                tail = (tail + [line.rstrip()])[-4:]
+        code = proc.wait()
+    except BaseException:
+        proc.terminate()
+        raise
+    if code != 0 or not out.exists():
+        raise BenchError(next((t for t in reversed(tail) if t.strip()), f"код {code}")[:300])
+    return read_json(out)
+
+
+# ---- прогон -----------------------------------------------------------------------------------------------
+
+def run(cfg: Config, plan: list[dict], glossary: Glossary, systems: list[str], out_dir: Path,
+        log: Callable[[str], None] = print, backend_for: Callable | None = None, fresh: bool = False) -> dict:
+    """Прогоняет системы по окнам плана и пишет отчёт в out_dir. backend_for — подставные модели (тесты)."""
+    if not systems:
+        raise BenchError("не названо ни одной системы")
+    systems = list(dict.fromkeys(systems))
+    parsed = {s: parse_system(s) for s in systems}
+    jobs, windows = [], []
+    for k, rec in enumerate(plan, 1):
+        files = [str(f) for f in sources(Path(rec["audio"]))]
+        for a, b in rec["windows"]:
+            jobs.append({"files": files, "a": a, "b": b})
+            windows.append({"recording": k, "from": a, "to": b, "decide": rec.get("decide", True)})
+    out_dir = Path(out_dir)
+    cache = out_dir / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    mode = norm_mode(cfg)
+    runs: dict[tuple[str, str], list[str]] = {}
+    for s, (base, _, norm) in parsed.items():
+        runs.setdefault((BASES[base][0], mode if norm else "off"), []).append(s)
+    gate = stages.Gate(cfg.queue, cfg.recordings_dir, log=log)
+    stamp = [[f, os.stat(f).st_size, int(os.stat(f).st_mtime)] for f in sorted({f for j in jobs for f in j["files"]})]
+    cut: dict[str, dict] = {}
+    done: dict[tuple[str, str], dict] = {}
+    errors: dict[str, str] = {}
+    for (backend, normalize), users in runs.items():
+        label = backend + ("" if normalize == "off" else f" ({normalize})")
+        saved = cache / f"{backend}_{normalize}_{stages.digest(backend, normalize, jobs, stamp, _revision(backend))}.json"
+        data = None if fresh else read_json(saved, None)
+        if data is not None:
+            log(f"{label}: готовый результат из прошлого прогона")
+            done[(backend, normalize)] = data
+            continue
+        try:
+            segments = None
+            if backend_for is not None:
+                data = recognize(cfg, backend, normalize, jobs, asr=backend_for(replace(cfg.asr, backend=backend)), log=log)
+            elif not cfg.queue.isolate and not trial.is_candidate(backend):
+                gate.wait(f"бенчмарк, {label}", stages.need_gb("asr:" + _need(backend)))
+                data = recognize(cfg, backend, normalize, jobs, log=log)
+            else:
+                free = gate.wait(f"бенчмарк, {label}", stages.need_gb("asr:" + _need(backend)))["free_before_gb"]
+                if trial.is_candidate(backend):
+                    if trial.snapshot(backend.removesuffix("_raw")) is None:
+                        raise BenchError("модель не скачана (что и откуда качается — meetscribe trial)")
+                    if normalize not in cut:
+                        log(f"режу окна на куски речи{'' if normalize == 'off' else f' ({normalize})'}")
+                        cut[normalize] = _child({"kind": "segments", "normalize": normalize, "jobs": jobs},
+                                                cache / "work")["segments"]
+                    segments = cut[normalize]
+                log(f"{label}: запускаю отдельным процессом, свободно памяти {free} ГБ")
+                data = _child({"kind": "asr", "backend": backend, "normalize": normalize, "jobs": jobs,
+                               "segments": segments}, cache / "work")
+                data.update(free_before_gb=free, free_after_gb=resources.gb(resources.free_bytes()))
+            done[(backend, normalize)] = data
+            write_json_atomic(saved, data)
+            log(f"{label}: распознавание {data['recognize_s']} с, загрузка {data['load_s']} с, пик {data['peak_gb']} ГБ")
+        except Exception as e:  # noqa: BLE001 — одна модель не должна срывать сравнение остальных
+            for s in users:
+                errors[s] = str(e) if isinstance(e, BenchError) else f"{type(e).__name__}: {e}"
+            log(f"{label}: не получилось — {errors[users[0]]}")
+        resources.release()
+    shutil.rmtree(cache / "work", ignore_errors=True)
+    summary = score(cfg, glossary, systems, parsed, windows, done, mode, errors, out_dir, log)
+    summary["recordings"] = [str(rec["audio"]) for rec in plan]
+    write_json_atomic(out_dir / "bench_consensus.json", summary)
+    _write_csv(out_dir, summary)
+    return summary
+
+
+def _need(backend: str) -> str:
+    return "gigaam" if backend.startswith("gigaam") else backend
+
+
+def _revision(backend: str) -> str:
+    return trial.get(backend.removesuffix("_raw")).revision if trial.is_candidate(backend) else ""
+
+
+# ---- подсчёт ----------------------------------------------------------------------------------------------
+
+def in_order(utts: list[dict]) -> list[int]:
+    """Номера реплик: дорожка за дорожкой. Модели режут речь по-разному, и реплики двух дорожек перемежаются у
+    них по-разному — расхождением это считать нельзя."""
+    return sorted(range(len(utts)), key=lambda i: (str(utts[i].get("track")), utts[i]["start"]))
+
+
+def count_terms(words: list[str], glossary: Glossary) -> Counter:
+    out = Counter()
+    for t in glossary.terms:
+        n = len(occurrences(words, term_tokens(t.canonical)))
+        if n:
+            out[t.canonical] = n
+    return out
+
+
+def is_latin(term: str) -> bool:
+    return bool(re.search(r"[A-Za-z]", term))
+
+
+def pool_terms(counts: dict[str, Counter]) -> Counter:
+    """Общий счёт терминов окна: столько раз термин слышат хотя бы два семейства моделей (второе по величине число)."""
+    out = Counter()
+    for term in {t for c in counts.values() for t in c}:
+        ranked = sorted((c.get(term, 0) for c in counts.values()), reverse=True)
+        if len(ranked) > 1 and ranked[1]:
+            out[term] = ranked[1]
+    return out
+
+
+def duel(texts: dict[str, list[str]], a: str, b: str, judges: list[str]) -> float | None:
+    """Насколько a ближе к судьям, чем b: среднее (d(b, судья) − d(a, судья)); больше нуля — a лучше."""
+    if a not in texts or b not in texts or not judges:
+        return None
+    diffs = [consensus.distance(texts[b], texts[j]) - consensus.distance(texts[a], texts[j]) for j in judges]
+    return round(sum(diffs) / len(diffs), 4)
+
+
+def score(cfg: Config, glossary: Glossary, systems: list[str], parsed: dict, windows: list[dict],
+          done: dict, mode: str, errors: dict[str, str], out_dir: Path, log: Callable[[str], None]) -> dict:
+    table = consensus.canonical(glossary)
+    n = len(windows)
+    norm_words: list[dict[str, list[str]]] = [{} for _ in windows]     # для расстояний
+    before: list[dict[str, Counter]] = [{} for _ in windows]           # термины до правки по глоссарию
+    after: list[dict[str, Counter]] = [{} for _ in windows]            # и после неё
+    applied: dict[str, list[dict]] = {}
+    on = replace(cfg, postprocess=replace(cfg.postprocess, glossary_enabled=True,
+                                          llm=replace(cfg.postprocess.llm, enabled=False)))
+    plain: dict[str, list[list[dict]]] = {}
+    for s in systems:
+        base, glossed, norm = parsed[s]
+        data = done.get((BASES[base][0], mode if norm else "off"))
+        if s in errors or data is None:
+            errors.setdefault(s, "нет текста модели")
+            continue
+        applied[s] = []
+        for i, utts in enumerate(data["windows"]):
+            order = in_order(utts)
+            raw = [u["text"] for u in utts]
+            res = postprocess.run({"utterances": [dict(u) for u in utts]}, on, glossary, log=lambda m: None) if utts else None
+            fixed = res.texts if res is not None else raw
+            shown = fixed if glossed else raw
+            norm_words[i][s] = consensus.normalize(" ".join(shown[k] for k in order), table)
+            before[i][s] = count_terms(tokens(" ".join(raw[k] for k in order)), glossary)
+            after[i][s] = count_terms(tokens(" ".join(fixed[k] for k in order)), glossary)
+            for f in (res.fixes if res is not None else []):
+                if f["status"] == "applied" and f["reason"] != "case":
+                    applied[s].append({"window": i, "time": f.get("time") or utts[f["utterance"] - 1]["start"],
+                                       "from": f["from"], "to": f["to"], "term": f["term"], "reason": f["reason"],
+                                       "score": f.get("score")})
+            plain.setdefault(s, []).append([{**utts[k], "text": shown[k]} for k in order])
+            stem = s.replace("+", "_")
+            write_text_atomic(out_dir / f"hyp_{stem}_w{i + 1}.txt",
+                              "".join(f"[{fmt_ts(u['start'])}] {t}\n" for u, t in zip(utts, shown)))
+    live = [s for s in systems if s not in errors]
+    family = {s: BASES[parsed[s][0]][1] for s in systems}
+    lead: dict[str, str] = {}                                   # семейство -> его главная система (без добавок, если есть)
+    for s in sorted(live, key=lambda s: ("+" in s, s.endswith("_raw"), systems.index(s))):
+        lead.setdefault(family[s], s)
+    per_window = [consensus.evaluate(w, {s: lead[family[s]] for s in w}) for w in norm_words]
+    pools = [pool_terms(_by_family(after[i], live, family, lead)) for i in range(n)]
+    results = {}
+    for s in systems:
+        rec: dict = {"system": s, "model": family[s]}
+        results[s] = rec
+        if s in errors:
+            rec["error"] = errors[s]
+            continue
+        base, _, norm = parsed[s]
+        data = done[(BASES[base][0], mode if norm else "off")]
+        values = [w["error"].get(s) for w in per_window]
+        rec["windows"] = [None if v is None else round(v, 4) for v in values]
+        rec["estimate"] = _round(consensus.spread(values))
+        rec["words"] = round(sum(len(w.get(s, [])) for w in norm_words) / n)
+        rec["terms"] = term_stats(s, before, after, pools, applied[s], live, family)
+        minutes = sum(w["to"] - w["from"] for w in windows) / 60
+        rec["run"] = {"recognize_s": data["recognize_s"], "load_s": data["load_s"], "sound_s": data["sound_s"],
+                      "s_per_10min": round(data["recognize_s"] / minutes * 10, 1) if minutes else None,
+                      "speed_x": round(data["sound_s"] / data["recognize_s"], 1) if data["recognize_s"] else None,
+                      "peak_gb": data["peak_gb"], "truncated": data.get("truncated", 0), "asr_model": data.get("model")}
+    pairs: dict[str, list] = {}
+    for i, w in enumerate(per_window):
+        for pair, value in w["distance"].items():
+            pairs.setdefault(pair, [None] * n)[i] = value
+    models = sorted({family[s] for s in live})
+    summary = {"mode": "consensus", "out": str(out_dir), "windows": windows,
+               "glossary": {"source": glossary.source, **glossary.stats()},
+               "normalize": mode if any(p[2] for p in parsed.values()) else None,
+               "models": models, "enough_models": len(models) >= 3, "systems": results,
+               "distances": {pair: {"windows": vals, **_round(consensus.spread(vals))} for pair, vals in sorted(pairs.items())},
+               "against": compare_candidates(systems, errors, parsed, family, lead, norm_words, windows, results),
+               "limits": list(consensus.LIMITS) + (list(RELATED) if {"gigaam", "gigaam_v4"} <= set(models) else [])}
+    summary["samples"] = write_samples(out_dir, windows, plain, lead, table)
+    unconfirmed = [{"system": s, **f} for s in live for f in results[s]["terms"].pop("unconfirmed_list")]
+    with open(out_dir / "bench_unconfirmed.csv", "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, ["system", "window", "time", "from", "to", "term", "reason", "score"])
+        w.writeheader()
+        for f in unconfirmed:
+            w.writerow({**f, "window": f["window"] + 1, "time": fmt_ts(f["time"])})
+    return summary
+
+
+def _round(spread: dict) -> dict:
+    return {k: v if k == "n" or v is None else round(v, 4) for k, v in spread.items()}
+
+
+def _by_family(counts: dict[str, Counter], live: list[str], family: dict, lead: dict) -> dict[str, Counter]:
+    return {f: counts[s] for f, s in lead.items() if s in live and s in counts}
+
+
+def term_stats(s: str, before: list, after: list, pools: list[Counter], fixes: list[dict], live: list[str],
+               family: dict) -> dict:
+    total = sum(sum(p.values()) for p in pools)
+    hit = {"before": 0, "after": 0}
+    for name, side in (("before", before), ("after", after)):
+        for i, pool in enumerate(pools):
+            hit[name] += sum(min(side[i][s].get(t, 0), k) for t, k in pool.items())
+    latin_before = sum(k for c in before for t, k in c[s].items() if is_latin(t))
+    latin_after = sum(k for c in after for t, k in c[s].items() if is_latin(t))
+    others = [o for o in live if family[o] != family[s]]
+    lonely = [f for f in fixes if others and not any(after[f["window"]][o].get(f["term"]) for o in others)]
+    return {"pool": total, "found_before": hit["before"], "found_after": hit["after"],
+            "recall_before": round(hit["before"] / total, 4) if total else None,
+            "recall_after": round(hit["after"] / total, 4) if total else None,
+            "latin_written": latin_before, "latin_total": latin_after,
+            "latin_share": round(latin_before / latin_after, 4) if latin_after else None,
+            "fixes": len(fixes), "unconfirmed": len(lonely), "unconfirmed_list": lonely}
+
+
+def compare_candidates(systems, errors, parsed, family, lead, norm_words, windows, results) -> list[dict]:
+    """Каждый кандидат против модели приложения: по оценке троек (обе и Parakeet) и при остальных моделях как судьях."""
+    if CURRENT not in systems or CURRENT in errors:
+        return []
+    out = []
+    for s in systems:
+        if s in errors or not trial.is_candidate(parsed[s][0]):
+            continue
+        judges = [x for f, x in lead.items() if f not in (family[s], family[CURRENT])]
+        third = lead.get("parakeet") if "parakeet" in lead and family[s] != "parakeet" else (judges or [None])[0]
+        trio = []
+        for w in norm_words:
+            if third is None or not {s, CURRENT, third} <= set(w):
+                trio.append(None)
+                continue
+            d = {(x, y): consensus.distance(w[x], w[y]) for x, y in ((s, CURRENT), (s, third), (CURRENT, third))}
+            e = consensus.estimate(d)
+            trio.append({"candidate": round(e[s], 4), "current": round(e[CURRENT], 4), "third": round(e[third], 4)})
+        gains = [duel(w, s, CURRENT, [j for j in judges if j in w]) for w in norm_words]
+        voting = [i for i, w in enumerate(windows) if w["decide"] and gains[i] is not None]
+        wins = sum(1 for i in voting if gains[i] > 0)
+        mine, cur = results[s]["terms"], results[CURRENT]["terms"]
+        peak = results[s]["run"]["peak_gb"]
+        checks = {"windows": bool(voting) and wins >= WIN_SHARE * len(voting),
+                  "terms": mine["recall_after"] is None or mine["recall_after"] >= cur["recall_after"],
+                  "memory": peak is None or peak <= MAX_PEAK_GB}
+        out.append({"system": s, "current": CURRENT, "judges": judges, "third": third, "trio": trio, "gain": gains,
+                    "wins": wins, "of": len(voting), "checks": checks, "rule_met": all(checks.values())})
+    return out
+
+
+# ---- показательные реплики --------------------------------------------------------------------------------
+
+def spans_of(utts: list[dict], table: dict) -> tuple[list[str], list[int]]:
+    """Слова реплик подряд и номер реплики каждого слова."""
+    words, owner = [], []
+    for k, u in enumerate(utts):
+        w = consensus.normalize(u["text"], table)
+        words += w
+        owner += [k] * len(w)
+    return words, owner
+
+
+def counterpart(base: list[dict], other: list[dict], table: dict) -> list[str]:
+    """Что другая модель услышала на месте каждой реплики: слова без пары достаются предыдущей реплике — так видно
+    и оборванный хвост фразы."""
+    a, owner = spans_of(base, table)
+    b, _ = spans_of(other, table)
+    got: list[list[str]] = [[] for _ in base]
+    at = 0
+    for i, j in align_long(a, b):
+        if i is not None:
+            at = owner[i]
+        if j is not None and base:
+            got[at].append(b[j])
+    return [" ".join(g) for g in got]
+
+
+def samples(windows: list[dict], plain: dict, base: str, others: list[str], table: dict, count: int = SAMPLES) -> list[dict]:
+    """Реплики, где base расходится с двумя другими моделями, а они между собой сходятся."""
+    out = []
+    for i, w in enumerate(windows):
+        if any(s not in plain for s in (base, *others)):
+            return []
+        utts = plain[base][i]
+        for track in sorted({str(u.get("track")) for u in utts}):
+            mine = [u for u in utts if str(u.get("track")) == track]
+            theirs = [counterpart(mine, [u for u in plain[o][i] if str(u.get("track")) == track], table) for o in others]
+            for k, u in enumerate(mine):
+                me = consensus.normalize(u["text"], table)
+                x, y = (t[k].split() for t in theirs[:2])
+                if max(len(x), len(y)) < 5:
+                    continue
+                far = min(consensus.distance(me, x), consensus.distance(me, y))
+                apart = consensus.distance(x, y)
+                if far > apart:
+                    out.append({"window": i, "recording": w["recording"], "time": u["start"], "track": track,
+                                "score": round((far - apart) * min(len(x), len(y), 20) / 20, 3), base: u["text"],
+                                **{o: t[k] for o, t in zip(others, theirs)}})
+    return sorted(out, key=lambda r: -r["score"])[:count]
+
+
+def write_samples(out_dir: Path, windows: list[dict], plain: dict, lead: dict, table: dict) -> dict:
+    """samples.md: где модель приложения одна против двух других и где один против двух кандидат."""
+    cur, third = lead.get("gigaam"), lead.get("parakeet") or lead.get("whisper")
+    new = lead.get("gigaam_v4") or lead.get("qwen3_asr")
+    if not (cur and new and third):
+        return {}
+    mine = samples(windows, plain, cur, [new, third], table)
+    his = samples(windows, plain, new, [cur, third], table, SAMPLES // 2)
+    out = ["# Показательные реплики", "",
+           "Отбор автоматический: одна модель расходится с двумя другими, а те между собой сходятся. Кто прав — слышно",
+           "только на записи. Текст других моделей — без пунктуации, термины приведены к глоссарию.", ""]
+    for title, rows, order in ((f"{cur} — один против двух", mine, (cur, new, third)),
+                               (f"{new} — один против двух", his, (cur, new, third))):
+        out += [f"## {title}", ""]
+        for k, r in enumerate(rows, 1):
+            out.append(f"{k}. запись {r['recording']}, {fmt_ts(r['time'])}, дорожка {r['track']}")
+            out += [f"   - **{s}**: {r.get(s) or '—'}" for s in order]
+        out += ["" if rows else "таких реплик нет", ""]
+    write_text_atomic(out_dir / "samples.md", "\n".join(out))
+    return {"current_alone": len(mine), "candidate_alone": len(his)}
+
+
+# ---- отчёт ------------------------------------------------------------------------------------------------
+
+def _pct(value, digits: int = 1) -> str:
+    return "—" if value is None else f"{value:.{digits}%}"
+
+
+def _write_csv(out_dir: Path, summary: dict) -> None:
+    n = len(summary["windows"])
+    with open(out_dir / "bench_consensus.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        terms = ("pool", "found_before", "found_after", "recall_before", "recall_after", "latin_written", "latin_total",
+                 "latin_share", "fixes", "unconfirmed")
+        runs = ("s_per_10min", "speed_x", "peak_gb", "load_s", "truncated")
+        w.writerow(["system", "model", "error_mean", "error_std", "error_min", "error_max",
+                    *[f"window_{i + 1}" for i in range(n)], "words", *[f"terms_{t}" for t in terms], *runs, "error"])
+        for rec in summary["systems"].values():
+            est, t, r = rec.get("estimate") or {}, rec.get("terms") or {}, rec.get("run") or {}
+            cells = [*[est.get(k) for k in ("mean", "std", "min", "max")], *rec.get("windows", [None] * n), rec.get("words"),
+                     *[t.get(k) for k in terms], *[r.get(k) for k in runs], rec.get("error")]
+            w.writerow([rec["system"], rec["model"], *["" if c is None else c for c in cells]])
+    with open(out_dir / "bench_distances.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["pair", "mean", *[f"window_{i + 1}" for i in range(n)]])
+        for pair, rec in summary["distances"].items():
+            w.writerow([pair, "" if rec["mean"] is None else rec["mean"], *["" if v is None else v for v in rec["windows"]]])
+
+
+def report(summary: dict) -> str:
+    """Отчёт для консоли: таблицы, прямое сравнение кандидатов, ограничения. Текста встреч в нём нет."""
+    wins = summary["windows"]
+    n = len(wins)
+    out = [f"окон: {n} (" + ", ".join((f"запись {w['recording']}: " if len({x['recording'] for x in wins}) > 1 else "")
+                                      + f"{fmt_ts(w['from'])}–{fmt_ts(w['to'])}" for w in wins) + ")", ""]
+    rows = [("система", "оценка ошибки", "разброс по окнам", *[str(i + 1) for i in range(n)], "слов")]
+    for name, r in summary["systems"].items():
+        if "error" in r:
+            rows.append((name, "ошибка: " + r["error"][:60], "", *[""] * n, ""))
+            continue
+        est = r["estimate"]
+        rows.append((name, _pct(est["mean"]),
+                     "—" if est["mean"] is None else f"{_pct(est['min'])}…{_pct(est['max'])} (±{est['std']:.1%})",
+                     *[_pct(v) for v in r["windows"]], str(r["words"])))
+    out.append(_grid(rows))
+    if not summary["enough_models"]:
+        out += ["", f"Оценка ошибки не посчитана: нужны тексты трёх разных моделей, а есть {len(summary['models'])} "
+                    f"({', '.join(summary['models']) or 'ни одной'}). Ниже — только расстояния между текстами."]
+    live = {k: r for k, r in summary["systems"].items() if "error" not in r}
+    if live:
+        rows = [("система", "термины до глоссария", "после", "латиницей сразу", "замен", "не подтверждено",
+                 "с на 10 мин", "скорость", "пик памяти")]
+        for name, r in live.items():
+            t, run_ = r["terms"], r["run"]
+            rows.append((name, f"{t['found_before']}/{t['pool']} ({_pct(t['recall_before'], 0)})",
+                         f"{t['found_after']}/{t['pool']} ({_pct(t['recall_after'], 0)})",
+                         f"{t['latin_written']}/{t['latin_total']} ({_pct(t['latin_share'], 0)})",
+                         str(t["fixes"]), str(t["unconfirmed"]), str(run_["s_per_10min"]),
+                         "—" if run_["speed_x"] is None else f"{run_['speed_x']}x",
+                         "—" if run_["peak_gb"] is None else f"{run_['peak_gb']} ГБ"))
+        out += ["", _grid(rows), "термины — от общего счёта: сколько раз термин слышат хотя бы две разные модели"]
+        cut_off = {k: r["run"]["truncated"] for k, r in live.items() if r["run"]["truncated"]}
+        if cut_off:
+            out.append("оборвано на пределе длины ответа: " + ", ".join(f"{k} — {v}" for k, v in cut_off.items()))
+    for c in summary["against"]:
+        ok = {True: "да", False: "нет"}
+        out += ["", f"{c['system']} против {c['current']} (судьи: {', '.join(c['judges']) or 'нет'}): ближе к судьям в "
+                    f"{c['wins']} из {c['of']} окон; разница по окнам: "
+                    + " ".join("—" if g is None else f"{g * 100:+.1f}" for g in c["gain"]) + " п. п."]
+        trio = [t for t in c["trio"] if t]
+        if trio:
+            mean = {k: sum(t[k] for t in trio) / len(trio) for k in ("candidate", "current", "third")}
+            out.append(f"  тройка: {c['system']} {_pct(mean['candidate'])}, {c['current']} {_pct(mean['current'])}, "
+                       f"{c['third']} {_pct(mean['third'])}")
+        out.append(f"  правило решения: окна — {ok[c['checks']['windows']]}, полнота терминов не хуже — "
+                   f"{ok[c['checks']['terms']]}, память до {MAX_PEAK_GB:.0f} ГБ — {ok[c['checks']['memory']]} -> "
+                   + ("выполнено; менять ли модель, решаете вы" if c["rule_met"] else "не выполнено, остаётся прежняя модель"))
+    rows = [("пара систем", "расхождение", *[str(i + 1) for i in range(n)])]
+    for pair, rec in summary["distances"].items():
+        rows.append((pair.replace("|", " ↔ "), _pct(rec["mean"]), *[_pct(v) for v in rec["windows"]]))
+    if len(rows) > 1:
+        out += ["", _grid(rows)]
+    return "\n".join(out + ["", *summary["limits"]])

@@ -116,3 +116,45 @@ def test_missing_tracks(cfg):
     sd.mkdir(parents=True)
     with pytest.raises(FileNotFoundError):
         Pipeline(cfg, asr=FakeAsr(), diarizer=FakeDiar(), log=lambda s: None).process(sd)
+
+
+class RecordingDiar(FakeDiar):
+    def __init__(self):
+        self.calls = []
+
+    def diarize(self, wav):
+        self.calls.append(wav.name)
+        return super().diarize(wav)
+
+
+def test_loudness_is_levelled_only_in_the_copy_for_recognition(cfg, monkeypatch):
+    from dataclasses import replace
+
+    from meetscribe import audio
+
+    sd = setup(cfg)
+    before = {t: (sd / f"{t}.wav").read_bytes() for t in ("mic", "system")}
+    on = replace(cfg, asr=replace(cfg.asr, normalize="dynaudnorm"))
+    asr, diar = FakeAsr(), RecordingDiar()
+    meeting = Pipeline(on, asr=asr, diarizer=diar, log=lambda s: None).process(sd)
+    assert asr.calls == ["mic16.dynaudnorm.wav", "system16.dynaudnorm.wav"]     # распознаётся выровненная копия
+    assert diar.calls == ["system16.wav"]                 # голоса — по обычному звуку, как образцы в базе голосов
+    assert "распознавание шло по копии звука с выровненной громкостью (dynaudnorm)" in meeting["notes"]
+    assert {t: (sd / f"{t}.wav").read_bytes() for t in ("mic", "system")} == before     # сами записи не тронуты
+    assert [u["text"] for u in meeting["utterances"]][0] == "Привет всем."
+
+    # выровнять не получилось — встреча распознаётся как раньше
+    real = audio.to_asr_wav
+
+    def broken(src, dst, normalize="off", **kw):
+        if normalize != "off":
+            raise audio.AudioError("конвертер не знает такого фильтра")
+        return real(src, dst, normalize, **kw)
+
+    monkeypatch.setattr(audio, "to_asr_wav", broken)
+    asr2 = FakeAsr()
+    again = Pipeline(on, asr=asr2, diarizer=RecordingDiar(), log=lambda s: None).process(sd, force=True)
+    assert asr2.calls == ["mic16.wav", "system16.wav"]
+    assert sum("выровнять не удалось" in n for n in again["notes"]) == 2
+    assert not any("выровненной" in n for n in again["notes"])
+    assert [u["text"] for u in again["utterances"]][0] == "Привет всем."

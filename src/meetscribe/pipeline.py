@@ -9,12 +9,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import audio, minutes, postprocess
+from . import audio, minutes, postprocess, resources, stages
 from . import glossary as gloss
 from .config import Config
 from .merge import (absorb_low_speech, assign_words_to_speakers, build_utterances, dedupe_bleed,
                     drop_hallucinations, merge_tracks)
-from .models import Utterance
+from .models import Turn, Utterance, Word
 from .render import low_speech, render_txt, speaker_counts, summary
 from .status import MARKER, read_status, write_status
 from .titles import session_time
@@ -25,6 +25,9 @@ SELF = "SELF"
 # Формат meeting.json. 2 — добавлено необязательное поле "app" (приложение, в котором шла встреча);
 # файлы версии 1 читаются как есть: поля нет — приложение неизвестно. Переписывать их не нужно.
 MEETING_VERSION = 2
+# Версии шагов: меняются вместе с кодом шага, если прежний сохранённый результат (.stages/) больше не годится.
+ASR_STAGE = 1
+DIAR_STAGE = 1
 
 
 def _started_at(session_dir: Path) -> str:
@@ -43,7 +46,11 @@ class Pipeline:
         self.cfg = cfg
         self._asr = asr
         self._diarizer = diarizer
+        # Модели подставили снаружи (тесты, сравнение моделей): тогда шаги идут в этом же процессе.
+        self._asr_given = asr is not None
+        self._diar_given = diarizer is not None
         self.log = log
+        self.asr_info: dict | None = None         # какая модель распознавала (из шага, если он шёл отдельным процессом)
         self._glossary: gloss.Glossary | None = None
         self.glossary_error: str | None = None
         self.last_words: list | None = None       # слова реплик последней собранной встречи (для постобработки)
@@ -74,18 +81,35 @@ class Pipeline:
         return self._diarizer
 
     # ------------------------------------------------------------------
-    def process(self, session_dir: Path, force: bool = False) -> dict:
+    def process(self, session_dir: Path, force: bool = False, fresh: bool = False) -> dict:
+        """Обрабатывает встречу. force — заново, даже если стенограмма есть (готовые шаги с тем же входом
+        берутся из .stages/); fresh — заново и без сохранённых шагов."""
         session_dir = Path(session_dir)
         name = session_dir.name
         out_json = session_dir / f"{name}.json"
-        if out_json.exists() and not force:
+        if out_json.exists() and not (force or fresh):
             self.log(f"{name}: уже обработана (используйте --force)")
             return read_json(out_json, {})
         write_status(session_dir, "running", "идёт обработка")
         (session_dir / MARKER).unlink(missing_ok=True)
         work = session_dir / "_work"
+        store = stages.Store(session_dir)
+        if fresh:
+            shutil.rmtree(store.dir, ignore_errors=True)
+        self._last_step = ("идёт обработка", 0.0)
+        gate = stages.Gate(self.cfg.queue, self.cfg.recordings_dir, log=lambda m: self.log(f"{name}: {m}"),
+                           status=lambda m: write_status(session_dir, "running", m, deferred=True),
+                           resumed=lambda: write_status(session_dir, "running", self._last_step[0],
+                                                        progress=round(self._last_step[1], 2)))
         try:
-            meeting = self._process(session_dir, work)
+            meeting = self._process(session_dir, work, store, gate)
+        except stages.Deferred as e:
+            # Началась встреча, а языковая модель уже в памяти: обработка повторится после встречи по заявке,
+            # распознавание и диаризация возьмутся готовые.
+            (session_dir / MARKER).write_text(now_iso() + "\n", encoding="utf-8")
+            write_status(session_dir, "queued", f"{stages.DEFERRED}{e} — продолжу после встречи")
+            self.log(f"{name}: обработка отложена — {e}")
+            raise
         except Exception as e:  # noqa: BLE001
             write_status(session_dir, "error", f"{type(e).__name__}: {e}", traceback=traceback.format_exc()[-1500:])
             raise
@@ -104,11 +128,12 @@ class Pipeline:
     def _step(self, session_dir: Path, message: str, progress: float) -> None:
         """Шаг обработки: в журнал и в status.json (оттуда его берёт демон для строки статуса)."""
         self.log(f"{session_dir.name}: {message} ...")
+        self._last_step = (message, progress)
         write_status(session_dir, "running", message, progress=round(progress, 2))
 
     def _ensure_model(self, step: Callable[[str, float], None]) -> None:
         """Скачивает выбранную модель распознавания, если её ещё нет (обычно это делают настройки приложения)."""
-        if self._asr is not None:                   # бэкенд подставили снаружи (тесты, сравнение моделей)
+        if self._asr_given:                         # бэкенд подставили снаружи (тесты, сравнение моделей)
             return
         from . import modelstore
         try:
@@ -129,15 +154,17 @@ class Pipeline:
 
         modelstore.download(spec, progress, poll_s=2.0)
 
-    def _process(self, session_dir: Path, work: Path) -> dict:
+    def _process(self, session_dir: Path, work: Path, store: "stages.Store | None" = None,
+                 gate: "stages.Gate | None" = None) -> dict:
         cfg = self.cfg
         name = session_dir.name
-        meeting, spk_data, raw = self.build(session_dir, work, lambda m, p: self._step(session_dir, m, p))
+        meeting, spk_data, raw = self.build(session_dir, work, lambda m, p: self._step(session_dir, m, p),
+                                            store=store, gate=gate)
 
         # Текст до правок сохраняется отдельно; если правка терминов упадёт, стенограмма останется как распознана.
         raw_txt = render_txt(meeting, cfg.speakers.min_person_speech_s)
         self._step(session_dir, "правлю термины по глоссарию", 0.9)
-        result = self.postprocess(meeting, step=lambda m, p: self._step(session_dir, m, p))
+        result = self.postprocess(meeting, step=lambda m, p: self._step(session_dir, m, p), store=store, gate=gate)
 
         self._step(session_dir, "свожу mp3 и стенограмму", 0.95)
         mp3 = session_dir / f"{name}.mp3"
@@ -154,20 +181,61 @@ class Pipeline:
         else:                                       # остались от прошлой обработки — к этой они не относятся
             postprocess.raw_path(session_dir).unlink(missing_ok=True)
             postprocess.fixes_path(session_dir).unlink(missing_ok=True)
+        self.quality(session_dir, meeting, result)
         if cfg.output.delete_raw and mp3.exists():
             for p in raw.values():
                 p.unlink(missing_ok=True)
         return meeting
 
-    def postprocess(self, meeting: dict, llm: bool = True,
-                    step: Callable[[str, float], None] | None = None) -> "postprocess.Result | None":
-        """Правит термины в репликах встречи (на месте) и дописывает заметки. Ничего не пишет на диск.
+    def quality(self, session_dir: Path, meeting: dict, result: "postprocess.Result | None") -> dict | None:
+        """Отчёт о качестве стенограммы (<имя>.quality.json): в каких репликах программа не уверена.
+        Стенограмму не меняет; если не получился — обработка всё равно считается удачной."""
+        from . import quality
+
+        if not self.cfg.output.quality_report:
+            return None
+        try:
+            fixes = [postprocess.public(f) for f in result.fixes] if result is not None else []
+            report = quality.build(meeting, self.cfg, fixes, None if self.glossary_error else self.glossary)
+            quality.save(session_dir, report)
+            self.log(f"{session_dir.name}: {quality.summary_line(report)}")
+            return report
+        except Exception as e:  # noqa: BLE001
+            self.log(f"{session_dir.name}: отчёт о качестве не записан: {type(e).__name__}: {e}")
+            return None
+
+    def postprocess(self, meeting: dict, llm: bool = True, step: Callable[[str, float], None] | None = None,
+                    store: "stages.Store | None" = None, gate: "stages.Gate | None" = None,
+                    ) -> "postprocess.Result | None":
+        """Правит термины в репликах встречи (на месте) и дописывает заметки. В папку встречи пишет только
+        ответы языковой модели (store) — чтобы прерванный проход не начинался заново.
 
         Любая ошибка здесь оставляет текст как распознан: в заметках встречи будет причина.
         """
         cfg = self.cfg
         if not (cfg.postprocess.glossary_enabled or cfg.postprocess.llm.enabled):
             return None
+        info: dict = {}               # сколько языковая модель ждала памяти и сколько её было свободно
+        used: list = []
+
+        def wrap(backend):
+            # Перед первым запросом — освободить память от других моделей и дождаться, пока её хватит; ответы
+            # модели сохраняются в папке встречи, чтобы прерванный проход не начинался заново.
+            used.append(backend)
+            return stages.CachedLLM(backend, store, "fix", stages.llm_guard(gate, "языковая модель (термины)", info,
+                                                                           release=self._release_models))
+
+        def llm_done() -> None:
+            for backend in used:      # модель больше не нужна: дальше только запись файлов
+                getattr(backend, "unload", lambda: None)()
+            if "t0" in info and store is not None:      # проход шёл в этом процессе: его пик — наш пик
+                rec = store.log("языковая модель (термины)", seconds=round(time.monotonic() - info["t0"], 1),
+                                peak_gb=resources.gb(resources.peak_bytes()),
+                                free_before_gb=info.get("free_before_gb"),
+                                free_after_gb=resources.gb(resources.free_bytes()),
+                                waited_s=info.get("waited_s", 0), forced=info.get("forced", False))
+                self.log(stages.describe(rec))
+
         try:
             glossary = self.glossary
             if self.glossary_error:
@@ -178,38 +246,97 @@ class Pipeline:
                 return None
             words = self.last_words if self.last_words and len(self.last_words) == len(meeting["utterances"]) else None
             result = postprocess.run(meeting, cfg, glossary, words=words, llm=llm, step=step, log=self.log,
-                                     before_llm=self._release_models)
+                                     wrap_llm=wrap)
         except Exception as e:  # noqa: BLE001
             meeting["notes"].append(f"правка терминов не выполнена, текст оставлен как распознан: {type(e).__name__}: {e}")
             self.log(meeting["notes"][-1])
+            llm_done()
             return None
+        llm_done()
+        if store is not None:
+            stages.clear_llm_cache(store, "fix")
         for u, text in zip(meeting["utterances"], result.texts):
             u["text"] = text
         meeting["notes"] += result.notes
         return result
 
     def _release_models(self) -> None:
-        """Перед языковой моделью освобождает память от моделей распознавания и диаризации (на Mac с 16 ГБ всё
-        вместе не помещается)."""
-        import gc
-        import sys
+        """Освобождает память от моделей распознавания и диаризации: на Mac с 16 ГБ в памяти должна быть одна
+        тяжёлая модель. Подставленные снаружи модели (тесты, сравнение) не трогаются — они не наши."""
+        if not self._asr_given:
+            self._asr = None
+        if not self._diar_given:
+            self._diarizer = None
+        resources.release()
 
-        self._asr = self._diarizer = None
-        gc.collect()
-        torch = sys.modules.get("torch")
-        try:
-            if torch is not None and torch.backends.mps.is_available():
-                torch.mps.empty_cache()
-        except Exception:  # noqa: BLE001
-            pass
+    # -- тяжёлые шаги: результат по ключу входа, отдельный процесс, замер памяти ------------------------------
+    def _heavy(self, title: str, kind: str, name: str, key: str | None, session_dir: Path, wav: Path,
+               store: "stages.Store | None", gate: "stages.Gate | None", given: bool, compute: Callable[[], dict]) -> dict:
+        """Выполняет тяжёлый шаг и возвращает его данные. С хранилищем: готовый результат берётся из него, а
+        шаг с настоящей моделью идёт отдельным процессом ([queue] isolate) — его память возвращается системе."""
+        if store is not None and key is not None:
+            data = store.load(name, key)
+            if data is not None:
+                self.log(f"{session_dir.name}: " + stages.describe(store.log(title, cached=True)))
+                return data
+        # подставленная модель (тесты, сравнение) памяти не занимает — ждать нечего
+        info = gate.wait(title, stages.need_gb(kind)) if gate is not None and not given else {}
+        t0 = time.monotonic()
+        isolated = store is not None and key is not None and not given and self.cfg.queue.isolate
+        if isolated:
+            rc = stages.run_child(stages.child_cmd(kind.split(":")[0], session_dir, wav, name, key))
+            data = store.load(name, key)
+            if rc != 0 or data is None:
+                raise RuntimeError(f"шаг «{title}» не выполнен (код {rc})")
+            meta = read_json(store.path(name), {}) or {}
+            seconds, peak = meta.get("seconds"), meta.get("peak_gb")
+        else:
+            data = compute()
+            seconds, peak = round(time.monotonic() - t0, 1), None
+            if not given:                                # модель жила в этом процессе: её пик — наш пик
+                peak = resources.gb(resources.peak_bytes())
+            if store is not None and key is not None:
+                store.save(name, key, data, seconds=seconds, peak_gb=peak)
+        if store is not None:
+            rec = store.log(title, seconds=seconds if seconds is not None else round(time.monotonic() - t0, 1),
+                            peak_gb=peak, isolated=isolated, free_before_gb=info.get("free_before_gb"),
+                            free_after_gb=resources.gb(resources.free_bytes()),
+                            waited_s=info.get("waited_s", 0), forced=info.get("forced", False))
+            self.log(f"{session_dir.name}: " + stages.describe(rec))
+        return data
+
+    def _asr_data(self, wav: Path, hints: list[str]) -> dict:
+        words = self.asr.transcribe(wav, hints, self.cfg.asr.language)
+        return {"words": [[w.start, w.end, w.text, w.prob] for w in words],
+                "backend": getattr(self.asr, "name", self.cfg.asr.backend),
+                "model": getattr(self.asr, "model_id", self.cfg.asr.model)}
+
+    def _diar_data(self, wav: Path) -> dict:
+        d = self.diarizer.diarize(wav)
+        return {"turns": [[t.start, t.end, t.speaker] for t in d.turns], "embeddings": d.embeddings,
+                "speech_s": d.speech_s}
+
+    def run_stage(self, kind: str, session_dir: Path, wav: Path, name: str, key: str) -> None:
+        """Тяжёлый шаг в отдельном процессе (`meetscribe stage`): считает и кладёт результат в хранилище."""
+        t0 = time.monotonic()
+        if kind == "asr":
+            data = self._asr_data(Path(wav), self.glossary.canonicals())
+        elif kind == "diar":
+            data = self._diar_data(Path(wav))
+        else:
+            raise ValueError(f"неизвестный шаг {kind!r}")
+        stages.Store(session_dir).save(name, key, data, seconds=round(time.monotonic() - t0, 1),
+                                       peak_gb=resources.gb(resources.peak_bytes()))
 
     def build(self, session_dir: Path, work: Path, step: Callable[[str, float], None] = lambda m, p: None,
-              diar_cache: dict | None = None, stats: dict | None = None) -> tuple[dict, dict, dict[str, Path]]:
+              diar_cache: dict | None = None, stats: dict | None = None, store: "stages.Store | None" = None,
+              gate: "stages.Gate | None" = None) -> tuple[dict, dict, dict[str, Path]]:
         """Дорожки -> встреча (словарь формата meeting.json), отпечатки спикеров, пути сырых дорожек.
 
-        В папку сессии ничего не пишет: только во временную work. Этим же пользуется сравнение моделей
+        Без store в папку сессии ничего не пишет: только во временную work. Так работает сравнение моделей
         (`compare.py`): diar_cache позволяет посчитать диаризацию один раз на все модели, в stats
-        складывается число распознанных слов и время распознавания.
+        складывается число распознанных слов и время распознавания. Со store (обычная обработка) результаты
+        распознавания и диаризации сохраняются в `.stages/` и при повторном запуске не пересчитываются.
         """
         cfg = self.cfg
         name = session_dir.name
@@ -232,9 +359,34 @@ class Pipeline:
             wav16 = work / f"{track}16.wav"
             if not wav16.exists():
                 audio.to_asr_wav(path, wav16)
+            # Распознавание может идти по копии с выровненной громкостью; диаризация и отпечатки голосов —
+            # всегда по обычной (отпечатки в базе голосов сняты с неё). Не получилось выровнять — распознаём как есть.
+            asr_wav, mode = wav16, cfg.asr.normalize
+            if mode != "off":
+                try:
+                    leveled = work / f"{track}16.{mode}.wav"
+                    if not leveled.exists():
+                        audio.to_asr_wav(path, leveled, mode)
+                    asr_wav = leveled
+                except audio.AudioError as e:
+                    mode = "off"
+                    notes.append(f"громкость дорожки {track} выровнять не удалось — распознана как есть ({e})")
+                    self.log(notes[-1])
             step(f"распознаю {track}", 0.05 if track == "mic" else 0.35)
             t0 = time.monotonic()
-            words = self.asr.transcribe(wav16, hints, cfg.asr.language)
+            key = None
+            if store is not None:
+                # подсказку из терминов понимает только Whisper: у остальных моделей глоссарий на результат не влияет
+                key = stages.digest("asr", ASR_STAGE, store.file_hash(path), cfg.asr.backend, cfg.asr.model,
+                                    cfg.asr.language, hints if cfg.asr.backend == "whisper_mlx" else None,
+                                    *([f"normalize={mode}"] if mode != "off" else []))
+            data = self._heavy(f"распознавание {track}", f"asr:{cfg.asr.backend}", f"asr_{track}", key, session_dir,
+                               asr_wav, store, gate, self._asr_given, lambda w=asr_wav: self._asr_data(w, hints))
+            if mode != "off" and not any("выровненной" in n for n in notes):
+                notes.append(f"распознавание шло по копии звука с выровненной громкостью ({mode})")
+            words = [Word(*w) for w in data["words"]]
+            self.asr_info = {"backend": data.get("backend") or cfg.asr.backend,
+                             "model": data.get("model") or cfg.asr.model}
             if stats is not None:
                 stats["asr_s"] = stats.get("asr_s", 0.0) + time.monotonic() - t0
                 stats["asr_audio_s"] = stats.get("asr_audio_s", 0.0) + audio.duration_s(wav16)
@@ -258,8 +410,19 @@ class Pipeline:
             if words:
                 d = diar_cache.get("system") if diar_cache is not None else None
                 if d is None:
+                    if not self._asr_given:              # модель распознавания больше не нужна — одна тяжёлая за раз
+                        self._asr = None
+                        resources.release()
                     step("диаризация system", 0.65)
-                    d = self.diarizer.diarize(wav16)
+                    key = None
+                    if store is not None:
+                        dc = cfg.diarization
+                        key = stages.digest("diar", DIAR_STAGE, store.file_hash(raw["system"]), dc.model,
+                                            dc.num_speakers, dc.min_speakers, dc.max_speakers)
+                    data = self._heavy("диаризация", "diar", "diar_system", key, session_dir, wav16, store, gate,
+                                       self._diar_given, lambda w=wav16: self._diar_data(w))
+                    from .diarize import DiarizationResult
+                    d = DiarizationResult([Turn(*t) for t in data["turns"]], data["embeddings"], data["speech_s"])
                     if diar_cache is not None:
                         diar_cache["system"] = d
                 labeled = assign_words_to_speakers(words, d.turns)
@@ -311,8 +474,8 @@ class Pipeline:
             "duration_s": round(duration, 1),
             "language": cfg.asr.language,
             # у Parakeet и GigaAM модель своя, а не та, что записана в [asr] model (там модель Whisper)
-            "asr": {"backend": getattr(self.asr, "name", cfg.asr.backend),
-                    "model": getattr(self.asr, "model_id", cfg.asr.model)},
+            "asr": self.asr_info or {"backend": getattr(self.asr, "name", cfg.asr.backend),
+                                     "model": getattr(self.asr, "model_id", cfg.asr.model)},
             "notes": notes,
             "speakers": speakers,
             "utterances": [u.to_dict() for u in utts],

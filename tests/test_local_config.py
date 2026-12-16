@@ -49,8 +49,10 @@ def test_personal_lists_are_written_to_the_local_file_only(tmp_path):
     p.write_text(MAIN, encoding="utf-8")
     local = tmp_path / "config.local.toml"
     assert LOCAL_KEYS == {"asr.glossary", "asr.replacements", "speakers.self_name", "paths.recordings",
-                          "paths.glossary", "postprocess.glossary_enabled", "postprocess.llm.enabled",
+                          "paths.glossary", "postprocess.glossary_enabled", "postprocess.glossary_v2",
+                          "postprocess.llm.enabled", "speakers.weak_voice_threshold", "asr.normalize",
                           "postprocess.llm.backend", "postprocess.llm.model", "postprocess.llm.base_url",
+                          "summary.mode", "summary.continuity", "summary.local_fallback_model",
                           "summary.enabled", "summary.backend", "summary.claude_model",
                           "summary.openai_model", "summary.openai_base_url",
                           "summary.deepseek_model", "summary.deepseek_base_url"}

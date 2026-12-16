@@ -7,9 +7,11 @@
 
 — при каждой смене состояния и раз в HEARTBEAT_S секунд. У строки-события есть ещё "event" и "data"
 (recording_started, recording_stopped, mic_silent, system_silent, levels_ok, processing_started,
-processing_done, processing_failed, summary_started, summary_done, summary_failed, recorder_crashed, error,
-error_cleared, started). Пока пишутся итоги встречи, состояние тоже «processing», а в строке есть
-"job": "summary". Журнал для людей в этом режиме пишется в stderr. Последнее состояние всегда лежит
+processing_done, processing_failed, processing_deferred, summary_started, summary_done, summary_failed,
+summary_deferred, recorder_crashed, error, error_cleared, started). Пока пишутся итоги встречи, состояние тоже
+«processing», а в строке есть "job": "summary". В каждой строке ещё "meeting" — причина, по которой тяжёлая
+обработка сейчас ждёт (идёт встреча), или null — и "queue": что обрабатывается, что ждёт и что отложено
+(jobqueue.snapshot). Журнал для людей в этом режиме пишется в stderr. Последнее состояние всегда лежит
 в recordings/.daemon.json.
 """
 from __future__ import annotations
@@ -24,14 +26,15 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import minutes, notify, retention, titles
+from . import jobqueue, minutes, notify, retention, stages, titles
+from .jobqueue import DEFERRED
 from .config import Config
 from .control import Control
 from .jobs import JobRunner, summary_cmd
 from .levels import session_levels, track_sizes
 from .recorder import Recorder
-from .status import (SUMMARY_MARKER, SUMMARY_STATE, pending_sessions, read_status, summary_path, word_questions,
-                     write_status)
+from .status import (MARKER, SUMMARY_MARKER, SUMMARY_STATE, pending_sessions, read_status, summary_path,
+                     word_questions, write_status)
 from .util import move_to_trash, now_iso, read_json, write_json_atomic
 from .watcher import Watcher
 from .windows import list_windows, screen_capture_allowed
@@ -181,6 +184,45 @@ def summary_finished(sd: Path, rc: int) -> tuple[str, dict] | None:
     return "summary_failed", {"session": sd.name, "message": st.get("message") or f"код {rc}"}
 
 
+def meeting_block(cfg: Config, watcher) -> str | None:
+    """Почему тяжёлую обработку сейчас начинать нельзя: идёт встреча. None — можно."""
+    if not cfg.watch.defer_processing_while_recording:
+        return None
+    if watcher.recording:
+        return "идёт запись встречи"
+    if watcher.meeting_now:
+        return "идёт встреча"
+    if cfg.queue.wait_for == "apps" and watcher.apps_open:
+        return "открыто приложение для встреч"
+    return None
+
+
+def stop_for_meeting(cfg: Config, block: str | None, runners, interrupted: dict, log) -> None:
+    """Встреча началась посреди тяжёлой работы ([queue] on_meeting = "interrupt"): работа останавливается и
+    повторится после встречи. Готовые шаги лежат в папке встречи (.stages/) и заново не считаются.
+    В interrupted запоминается, что остановили и почему: по нему исход работы — «отложена», а не «упала»."""
+    if not block or cfg.queue.on_meeting != "interrupt":
+        return
+    for runner in runners:
+        if runner.busy() and runner.current not in interrupted:
+            interrupted[runner.current] = block
+            log(f"{block}: останавливаю работу над {runner.current.name} — продолжу после встречи")
+            runner.terminate()
+
+
+def requeue_transcript(sd: Path, why: str) -> None:
+    """Обработку встречи отложили: она вернётся в очередь по заявке."""
+    (sd / MARKER).write_text(now_iso() + "\n", encoding="utf-8")
+    write_status(sd, "queued", f"{DEFERRED}{why} — продолжу после встречи")
+
+
+def requeue_summary(sd: Path, why: str) -> None:
+    """Работу над итогами отложили: заявка остаётся, а состояние — не «пишутся», иначе встреча выглядела бы занятой."""
+    force = minutes.requested_force(sd)
+    minutes.set_state(sd, "error", f"{DEFERRED}{why} — продолжу после встречи")
+    minutes.request(sd, force=force)
+
+
 def run(cfg: Config, status_json: bool = False) -> int:
     rec_dir = cfg.recordings_dir
     rep = Reporter(rec_dir, status_json)
@@ -216,8 +258,12 @@ def run(cfg: Config, status_json: bool = False) -> int:
     summaries = JobRunner(summary_cmd, log=rep.log, stdout=sys.stderr if status_json else None,
                           what=("итоги встречи", "работа над итогами"))
 
+    queue: list[dict] = []                  # очередь на момент последнего обхода папки записей
+    interrupted: dict[Path, str] = {}       # работы, остановленные из-за начавшейся встречи: папка -> причина
+
     def snapshot() -> dict:
-        base = {"paused_until": control.paused_until(), "auto_record": cfg.watch.auto_record}
+        base = {"paused_until": control.paused_until(), "auto_record": cfg.watch.auto_record,
+                "meeting": meeting_block(cfg, watcher), "queue": list(queue)}
         if watcher.recording:
             return {"state": "recording", "session": watcher.current_session, "since": watcher.started_at,
                     "progress": None, "message": "идёт запись", "app": watcher.current_app, **base}
@@ -275,9 +321,18 @@ def run(cfg: Config, status_json: bool = False) -> int:
                 watcher.command(cmd)
             watcher.tick()
 
+            block = meeting_block(cfg, watcher)
+            stop_for_meeting(cfg, block, (jobs, summaries), interrupted, rep.log)
+
             jobs.busy()
             fin = jobs.take_finished()
-            if fin is not None:
+            if fin is not None and (fin[0] in interrupted or fin[1] == stages.EXIT_DEFERRED):
+                sd, rc = fin
+                why = interrupted.pop(sd, None) or "идёт встреча"
+                requeue_transcript(sd, why)
+                rep.event("processing_deferred", {"session": sd.name, "reason": why})
+                last_scan = float("-inf")
+            elif fin is not None:
                 sd, rc = fin
                 st = read_status(sd)
                 if rc == 0 and st.get("state") == "done":
@@ -297,7 +352,13 @@ def run(cfg: Config, status_json: bool = False) -> int:
 
             summaries.busy()
             fin = summaries.take_finished()
-            if fin is not None:
+            if fin is not None and (fin[0] in interrupted or fin[1] == stages.EXIT_DEFERRED):
+                sd, rc = fin
+                why = interrupted.pop(sd, None) or "идёт встреча"
+                requeue_summary(sd, why)
+                rep.event("summary_deferred", {"session": sd.name, "reason": why})
+                last_scan = float("-inf")
+            elif fin is not None:
                 sd, rc = fin
                 outcome = summary_finished(retitle(rec_dir, sd, cfg.speakers.min_person_speech_s, rep.log), rc)
                 if outcome is not None:
@@ -306,9 +367,8 @@ def run(cfg: Config, status_json: bool = False) -> int:
             now = time.monotonic()
             if now - last_scan >= 10.0:
                 last_scan = now
-                blocked = cfg.watch.defer_processing_while_recording and watcher.recording
-                if not blocked and not jobs.busy() and not summaries.busy():
-                    exclude = {watcher.current_session} if watcher.current_session else set()
+                exclude = {watcher.current_session} if watcher.current_session else set()
+                if not block and not jobs.busy() and not summaries.busy():
                     pend = pending_sessions(rec_dir, cfg.watch.auto_process, exclude)
                     if pend:
                         jobs.start(pend[0])
@@ -318,6 +378,12 @@ def run(cfg: Config, status_json: bool = False) -> int:
                         if want:
                             summaries.start(want[0])
                             rep.event("summary_started", {"session": want[0].name})
+                fresh = jobqueue.snapshot(cfg, jobs.current, summaries.current, block, exclude)
+                if fresh != queue:
+                    for item in fresh:              # в журнал — только новое: что отложено и почему
+                        if item["state"] == "deferred" and item not in queue:
+                            rep.log("очередь: " + jobqueue.describe(item))
+                    queue[:] = fresh
                 # срок хранения сырых дорожек — раз в час и только в простое
                 if cfg.output.raw_keep_days > 0 and now - last_sweep >= RETENTION_EVERY_S \
                         and not watcher.recording and not jobs.busy() and not summaries.busy():

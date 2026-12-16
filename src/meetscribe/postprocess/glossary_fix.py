@@ -27,6 +27,7 @@ MIN_EDGE = 3                   # крайнее слово такой групп
 RUSSIAN_ASK_EXTRA = 0.05       # насколько строже порог вопроса для термина, записанного по-русски
 MIN_STEM = 3                   # после снятия падежного окончания от слова должно остаться не меньше букв
 SUGGESTIONS = 3                # сколько вариантов предлагать в вопросе
+SHORT_ALIAS = 5                # правила второй очереди: вариант не длиннее — только точное совпадение
 
 _VOWELS = frozenset("aeiou")
 _PAIRS = frozenset(frozenset(p) for p in ("bp", "dt", "gk", "zs", "vf"))     # звонкая и глухая
@@ -127,15 +128,44 @@ def _cyrillic(text: str) -> bool:
 class Fixer:
     """Глоссарий, подготовленный к правке реплик."""
 
-    def __init__(self, glossary: Glossary, threshold: float = 0.84, ask: float = 0.70, min_len: int = 5):
+    def __init__(self, glossary: Glossary, threshold: float = 0.84, ask: float = 0.70, min_len: int = 5,
+                 v2: bool = False, names: list[str] | tuple = (), lexicon=None):
+        """v2 — правила второй очереди: вариант не длиннее SHORT_ALIAS букв совпадает только точно; вариант,
+        который сам — обычное русское слово (по словарю lexicon), не заменяется (common_aliases — что пропущено);
+        имена участников встречи (names) и слова имён из глоссария не трогаются."""
         self.glossary = glossary
         self.threshold = min(max(threshold, 0.0), 1.0)
         self.ask = min(max(ask, 0.0), self.threshold)
         self.min_len = max(min_len, 2)
-        self.rules = repl.compile_rules(glossary.rules(), max_rules=10_000) if glossary.rules() else None
+        self.v2 = v2
+        rules = glossary.rules()
+        self.common_aliases: list[tuple[str, str]] = []    # (вариант, термин): обычные слова, которые не заменяем
+        if v2:
+            if lexicon is None:
+                from .. import lexicon as _lexicon
+                lexicon = _lexicon
+            kept = []
+            for rule in rules:
+                good = []
+                for alias in rule["from"]:
+                    toks = repl.tokens(alias)
+                    if len(toks) == 1 and lexicon.common(toks[0]):
+                        self.common_aliases.append((alias, rule["to"]))
+                    else:
+                        good.append(alias)
+                if good:
+                    kept.append({"to": rule["to"], "from": good})
+            rules = kept
+        self.rules = repl.compile_rules(rules, max_rules=10_000, exact_max_len=SHORT_ALIAS if v2 else 0) if rules else None
         self.canon = {repl.norm(t.canonical): t.canonical for t in glossary.terms}
         self.known = set(self.canon) | {repl.norm(p) for p in glossary.people}
-        self.exceptions = {repl.norm(x) for x in glossary.exceptions}
+        if v2:                                             # «Иван Петров»: каждое слово имени — тоже имя
+            for name in [*glossary.people, *names]:
+                self.known.update(repl.norm(w) for w in name.split() if len(w) >= 3)
+        # варианты «только по смыслу»: в тексте отмечаются, но не заменяются (их правит проход языковой модели)
+        self.context = glossary.context_map()
+        # слово «только по смыслу» по созвучию тоже не заменяется: иначе пометка ничего бы не значила
+        self.exceptions = {repl.norm(x) for x in glossary.exceptions} | set(self.context)
         # термины, которые ищутся по созвучию: (запись «как звучит», правильное написание, русское ли слово)
         self.sounds: list[tuple[str, str, bool]] = []
         if self.threshold < 1.0:
@@ -163,6 +193,8 @@ class Fixer:
         if self.rules:
             els = self._aliases(els)
         els = self._sounds(els)
+        if self.context:
+            self._context(els)
         out, fixes, pos = [], [], 0
         for el in els:
             start = pos + len(repl._EDGES.match(el["text"]).group(1))
@@ -195,6 +227,24 @@ class Fixer:
                              "status": "applied"}
             out.append(el)
         return out
+
+    def _context(self, els: list[dict]) -> None:
+        """Отмечает слова — варианты «только по смыслу» (обычное слово, которое иногда значит термин): запись
+        со статусом context. Текст не меняется."""
+        for el in els:
+            if el["fix"]:
+                continue
+            core = _core(el["text"])
+            low = repl.norm(core)
+            term = self.context.get(low)
+            if term is None:
+                for e in repl.ENDINGS:
+                    if low.endswith(e) and len(low) - len(e) >= MIN_STEM and low[:-len(e)] in self.context:
+                        term = self.context[low[:-len(e)]]
+                        break
+            if term is not None and not any(a.get("term") == term for a in el.get("asks", [])):
+                el.setdefault("asks", []).append({"from": core, "to": None, "term": term, "reason": "context",
+                                                  "score": None, "status": "context"})
 
     # -------------------------------------------------------------------------------------------------
     def _candidates(self, els: list[dict], p: int, n: int) -> list[tuple[float, str, str]]:
@@ -314,6 +364,25 @@ class Fixer:
         return {"to": term, "term": term, "reason": "case", "score": 1.0, "status": "applied"}
 
 
+def review(glossary: Glossary, lexicon=None) -> dict:
+    """Что в глоссарии поведёт себя иначе с правилами второй очереди (для `glossary check`):
+    common — варианты, которые сами обычные слова (не заменяются, пока не помечены context_only);
+    short — короткие варианты (совпадают только точно); dictionary — есть ли словарь, чтобы судить об обычных."""
+    if lexicon is None:
+        from .. import lexicon as _lexicon
+        lexicon = _lexicon
+    common, short = [], []
+    for t in glossary.terms:
+        for alias in t.aliases:
+            toks = repl.tokens(alias)
+            if len(toks) == 1 and lexicon.common(toks[0]):
+                common.append((alias, t.canonical))
+            elif sum(len(x) for x in toks) <= SHORT_ALIAS and toks[-1][-1] in repl._CONSONANTS:
+                short.append((alias, t.canonical))
+    return {"common": common, "short": short, "dictionary": lexicon.available(),
+            "dictionary_problem": None if lexicon.available() else lexicon.problem()}
+
+
 def _same_word(word: str, term: str) -> bool:
     """Слово — это термин в какой-то падежной форме («апельсина» при термине «апельсин»)."""
     return word == term or (word.startswith(term) and word[len(term):] in repl.ENDINGS)
@@ -374,14 +443,14 @@ def _cased(term: str, ending: str, heard: str) -> str:
 
 
 def apply(utterances: list[dict], glossary: Glossary, threshold: float = 0.84, ask: float = 0.70,
-          min_len: int = 5, words: list | None = None) -> tuple[list[str], list[dict]]:
+          min_len: int = 5, words: list | None = None, fixer: "Fixer | None" = None) -> tuple[list[str], list[dict]]:
     """Правит реплики встречи. Возвращает новые тексты (по одному на реплику) и записи о правках.
 
     utterances — реплики из meeting.json; words — слова каждой реплики со временем (или None).
     У записи: "utterance" — номер реплики с 1, "time"/"end" — время слова в записи встречи, если известно,
-    иначе время реплики.
+    иначе время реплики. fixer — готовый Fixer (с правилами второй очереди), иначе он собирается по порогам.
     """
-    fixer = Fixer(glossary, threshold, ask, min_len)
+    fixer = fixer or Fixer(glossary, threshold, ask, min_len)
     texts, fixes = [], []
     for i, u in enumerate(utterances):
         text, found = fixer.fix(u["text"], words[i] if words and i < len(words) else None)

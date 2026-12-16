@@ -83,6 +83,11 @@ def prompt(block: dict, texts: list[str], glossary: Glossary) -> str:
     lines = ["Глоссарий.", "Термины: " + ", ".join(glossary.canonicals())]
     if glossary.people:
         lines.append("Имена: " + ", ".join(glossary.people))
+    hints = glossary.context_map()
+    if hints:
+        # обычные слова, которыми иногда называют термин: программа их сама не заменяет — решает смысл реплики
+        lines.append("Обычные слова, которыми иногда называют термин (правь, только если по смыслу речь о термине): "
+                     + ", ".join(f"{alias} -> {term}" for alias, term in hints.items()))
     if block["context"]:
         lines += ["", "Предыдущие реплики — только для понимания, их не правь:"]
         lines += [f"[{n}] {texts[n - 1]}" for n in block["context"]]
@@ -168,6 +173,15 @@ _NOUN_ENDINGS = frozenset(("", "а", "я", "у", "ю", "е", "и", "ы", "о", "
                            "ам", "ям", "ами", "ями", "ах", "ях", "ов", "ев"))
 
 
+def _context_alias(heard: str, term: str, glossary: Glossary) -> bool:
+    """Услышанное — вариант «только по смыслу» этого термина (сам или с падежным окончанием)."""
+    hints = glossary.context_map()
+    low = repl.norm(heard)
+    if hints.get(low) == term:
+        return True
+    return any(low.endswith(e) and len(low) - len(e) >= 3 and hints.get(low[:-len(e)]) == term for e in repl.ENDINGS)
+
+
 def _case_form(heard: str, term: str) -> bool:
     """Услышанное — это термин в какой-то падежной форме: «матвея» при «матвей», «марию» при «мария»."""
     base = term[:-1] if term[-1] in "аяйьоеиыу" else term
@@ -208,6 +222,10 @@ def check(item: dict, own: set[int], texts: list[str], glossary: Glossary, min_s
         return {**rec, "status": "skip"}                     # то же слово в падеже: начальной формой его не заменяем
     if not _find(texts[n - 1], heard):
         return {**rec, "note": "нет такого слова в реплике"}
+    if _context_alias(heard, term, glossary):
+        # владелец сам записал, что это слово иногда значит термин: созвучия тут нет и не должно быть
+        return {**rec, "to": new, "score": 1.0, "reason": "llm", "note": "вариант «только по смыслу»",
+                "status": "applied"}
     score = _score(heard, term)
     rec["score"] = round(score, 3)
     if score < min_score:
@@ -243,7 +261,7 @@ def _replace(texts: list[str], n: int, heard: str, new: str, fixes: list[dict]) 
     texts[n - 1] = "".join(out)
     for f in mine:
         fa, fb = f["_span"]
-        if f["status"] == "ask" and any(fa < b and a < fb for a, b in places):
+        if f["status"] in ("ask", "context") and any(fa < b and a < fb for a, b in places):
             f.update(status="resolved", note="исправлено языковой моделью")      # вопрос владельцу уже не нужен
         delta = sum(d for (a, b), d in zip(places, deltas) if b <= fa)
         f["_span"] = (fa + delta, fb + delta)

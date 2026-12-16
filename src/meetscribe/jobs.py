@@ -1,6 +1,8 @@
 """Запуск тяжёлой обработки отдельным процессом (по одной за раз)."""
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -50,9 +52,14 @@ class JobRunner:
         self.log(f"запускаю {self.what[0]} {session_dir.name}")
         self.current = session_dir
         self.started_at = now_iso()
+        # Своя группа процессов: работа запускает тяжёлые шаги дочерними процессами, и остановить её нужно
+        # вместе с ними (terminate).
         self.proc = subprocess.Popen(self.cmd_for(session_dir), stdin=subprocess.DEVNULL,
-                                     stdout=self.stdout, stderr=self.stdout)
+                                     stdout=self.stdout, stderr=self.stdout, start_new_session=True)
 
     def terminate(self) -> None:
         if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except (OSError, AttributeError):
+                self.proc.terminate()

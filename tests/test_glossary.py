@@ -65,8 +65,6 @@ def test_glossary_values_stay_text():
     ("terms: [{canonical: A1, aliases: [бэ]}, {canonical: B1, aliases: [бэ]}]", "двух замен"),
     ("terms: [{canonical: A1}, {canonical: a1}]", "дважды"),
     ("terms: [{aliases: [x]}]", "canonical"),
-    ("terms: [{canonical: A1, alias: [x]}]", "неизвестные ключи"),
-    ("words: []", "неизвестные разделы"),
     ("terms: [{canonical: A1, fuzzy: maybe}]", "true или false"),
     ("terms:\n  - canonical: [A1\n", "строка"),
     ("terms: [{canonical: A1, aliases: [б1]}, {canonical: б1, aliases: [в1]}]", "цепочкой"),

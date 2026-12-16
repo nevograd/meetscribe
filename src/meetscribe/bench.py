@@ -7,9 +7,12 @@
   gigaam               — стенограмма как сейчас (берётся готовая, если она есть, иначе фрагмент распознаётся заново);
   gigaam+glossary      — она же после правки по глоссарию (postprocess/glossary_fix.py);
   gigaam+glossary+llm  — плюс проход локальной языковой модели (postprocess/llm_fix.py);
-  whisper_prompt       — Whisper с подсказкой из терминов глоссария;
+  gigaam+norm          — распознавание по копии звука с выровненной громкостью ([asr] normalize);
+  whisper_prompt       — Whisper с подсказкой из терминов глоссария; whisper — без подсказки;
   parakeet             — Parakeet.
 Whisper и Parakeet здесь только для сравнения: в обычной обработке работает модель, выбранная в настройках.
+
+Без эталона (ключа --ref нет) модели распознавания сравниваются между собой — asrbench.py.
 
 Что считается (эталон — текст той же встречи, выверенный руками; слова сравниваются без регистра и пунктуации):
   WER              — доля правок, которыми гипотеза превращается в эталон;
@@ -28,7 +31,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
-from . import audio, postprocess
+from . import audio, postprocess, resources
 from . import replacements as repl
 from .config import Config
 from .glossary import Glossary
@@ -37,8 +40,10 @@ from .render import fmt_ts
 from .textalign import align, align_long, parse_transcript, spans, strip_speakers, tokens
 from .util import read_json, write_json_atomic, write_text_atomic
 
-SYSTEMS = ("gigaam", "gigaam+glossary", "gigaam+glossary+llm", "whisper_prompt", "parakeet")
-ASR_OF = {"gigaam": "gigaam", "whisper_prompt": "whisper_mlx", "parakeet": "parakeet"}
+SYSTEMS = ("gigaam", "gigaam+glossary", "gigaam+glossary+llm", "gigaam+norm", "whisper_prompt", "whisper", "parakeet")
+ASR_OF = {"gigaam": "gigaam", "gigaam+norm": "gigaam", "whisper_prompt": "whisper_mlx", "whisper": "whisper_mlx",
+          "parakeet": "parakeet"}
+DEFAULT_NORMALIZE = "dynaudnorm"       # чем выравнивать громкость в системе gigaam+norm, если в настройках выключено
 NEAR = 4                       # на сколько слов выравнивание может «промахнуться» мимо термина
 
 
@@ -92,22 +97,28 @@ def sources(audio_path: Path) -> list[Path]:
     return [audio_path]
 
 
+def norm_mode(cfg: Config) -> str:
+    """Чем выравнивается громкость в системе gigaam+norm: способ из настроек, а если там выключено — обычный."""
+    return cfg.asr.normalize if cfg.asr.normalize != "off" else DEFAULT_NORMALIZE
+
+
 def transcribe(cfg: Config, backend: str, files: list[Path], t0: float, t1: float | None, hints: list[str],
-               work: Path, backend_for: Callable | None = None) -> list[dict]:
-    """Распознаёт фрагмент каждой дорожки и собирает реплики по времени — так же, как обычная обработка."""
-    if backend_for is None:
-        from .asr import get_backend as backend_for
-    asr = backend_for(replace(cfg.asr, backend=backend))
+               work: Path, backend_for: Callable | None = None, normalize: str = "off", asr=None) -> list[dict]:
+    """Распознаёт фрагмент каждой дорожки и собирает реплики по времени — так же, как обычная обработка.
+    normalize — выровнять громкость в копии фрагмента; asr — уже загруженная модель (чтобы не грузить её заново)."""
+    if asr is None:
+        if backend_for is None:
+            from .asr import get_backend as backend_for
+        asr = backend_for(replace(cfg.asr, backend=backend))
     work.mkdir(parents=True, exist_ok=True)
     tracks = []
     for src in files:
         wav = work / f"{src.stem}_{backend}.wav"
-        args = ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t0:.2f}"]
-        if t1 is not None:
-            args += ["-t", f"{t1 - t0:.2f}"]
-        audio._run(args + ["-i", str(src), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)])
+        audio.to_asr_wav(src, wav, start_s=t0, length_s=None if t1 is None else t1 - t0)
         if audio.max_volume_db(wav) < cfg.asr.min_track_db:
             continue                                         # пустая дорожка (мёртвый микрофон) — как в конвейере
+        if normalize != "off":
+            audio.to_asr_wav(src, wav, normalize, start_s=t0, length_s=None if t1 is None else t1 - t0)
         words = asr.transcribe(wav, hints, cfg.asr.language)
         utts = build_utterances([(w, "S") for w in words], src.stem, cfg.output.utterance_gap_s)
         tracks.append(utts)
@@ -247,7 +258,7 @@ def run(cfg: Config, audio_path: Path | None, ref_path: Path, glossary: Glossary
             fixes: list[dict] = []
             rec: dict = {"system": name}
             try:
-                if name.startswith("gigaam"):
+                if name.startswith("gigaam") and name != "gigaam+norm":
                     if base is None:
                         if hyp_path is not None:
                             base = cut(load_transcript(Path(hyp_path)), t0, t1)
@@ -269,8 +280,10 @@ def run(cfg: Config, audio_path: Path | None, ref_path: Path, glossary: Glossary
                     if audio_path is None:
                         raise BenchError("для этой системы нужна запись (--audio)")
                     hints = glossary.canonicals() if name == "whisper_prompt" else []
-                    utts = transcribe(cfg, ASR_OF[name], sources(Path(audio_path)), t0, t1, hints, work, backend_for)
+                    utts = transcribe(cfg, ASR_OF[name], sources(Path(audio_path)), t0, t1, hints, work, backend_for,
+                                      normalize=norm_mode(cfg) if name == "gigaam+norm" else "off")
                     texts = [u["text"] for u in utts]
+                    resources.release()                      # следующая система загрузит свою модель
                 rec.update(evaluate(ref, texts, fixes, glossary))
                 stem = name.replace("+", "_")
                 write_text_atomic(out_dir / f"hyp_{stem}.txt",
