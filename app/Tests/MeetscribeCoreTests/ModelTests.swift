@@ -175,6 +175,36 @@ import Testing
         #expect(t.last == "Выход (запись будет остановлена и сохранена)")
     }
 
+    @Test func queueShowsWhatWaitsAndWhy() throws {
+        let line = #"{"state": "recording", "session": "2026-12-04_1100", "since": "2026-12-04T11:00:00+03:00", "auto_record": true, "meeting": "идёт встреча", "queue": [{"session": "2026-12-03_1530", "job": "transcript", "state": "deferred", "message": "", "reason": "идёт встреча"}, {"session": "2026-12-02_1000", "job": "summary", "state": "waiting", "message": null, "reason": null}]}"#
+        let s = try #require(EngineStatus.parse(line: line))
+        #expect(s.meeting == "идёт встреча" && s.queue?.count == 2)
+        let menu = MenuModel.build(status: s, engineStopped: nil, sessions: [])
+        let entry = try #require(menu.first { $0.title.hasPrefix("Очередь обработки") })
+        #expect(entry.title == "Очередь обработки: 2 — ждёт: идёт встреча")
+        #expect(entry.children.map(\.title) == ["03.12.2026 15:30: стенограмма — отложено (идёт встреча)",
+                                                "02.12.2026 10:00: итоги — в очереди"])
+        // одна идущая работа видна в строке статуса — отдельный пункт не нужен; старый движок об очереди молчит
+        let one = EngineStatus(state: .processing, session: "2026-12-03_1530", queue: [QueueItem(session: "2026-12-03_1530", job: "transcript", state: "running")])
+        #expect(!titles(MenuModel.build(status: one, engineStopped: nil, sessions: [])).contains { $0.hasPrefix("Очередь") })
+        #expect(!titles(MenuModel.build(status: EngineStatus(state: .idle), engineStopped: nil, sessions: [])).contains { $0.hasPrefix("Очередь") })
+    }
+
+    @Test func deferredWorkSaysWhy() throws {
+        let s = try #require(EngineStatus.parse(line: #"{"state":"processing","session":"2026-12-04_1100","progress":0.35,"message":"отложено: мало свободной памяти"}"#))
+        #expect(StatusPresenter.line(s) == "Обработка 2026-12-04_1100: отложено — мало свободной памяти")
+        var t = s
+        t.job = "summary"
+        #expect(StatusPresenter.line(t) == "Итоги 2026-12-04_1100: отложено — мало свободной памяти")
+    }
+
+    @Test func qualitySettingsAreKnownOnlyToNewEngine() throws {
+        let new = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(#"{"config": "/c", "values": {"summary.mode": "v2", "speakers.weak_voice_threshold": 0.65}, "editable": []}"#.utf8))
+        #expect(new.has("summary.mode") && new.double("speakers.weak_voice_threshold") == 0.65)
+        let old = try JSONDecoder().decode(ConfigSnapshot.self, from: Data(#"{"config": "/c", "values": {}, "editable": []}"#.utf8))
+        #expect(!old.has("summary.mode") && old.double("speakers.weak_voice_threshold") == 0)
+    }
+
     @Test func pausedAndDisabled() {
         let paused = titles(MenuModel.build(status: EngineStatus(state: .idle, pausedUntil: "forever", autoRecord: true),
                                              engineStopped: nil, sessions: []))

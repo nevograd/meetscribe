@@ -104,6 +104,7 @@ public enum MenuModel {
         } else if let status {
             items.append(MenuEntry(StatusPresenter.line(status, now: now, timeZone: timeZone)))
             if recording, let session = status.session { items.append(MenuEntry("Сессия \(session)")) }
+            if let queue = queueEntry(status) { items.append(queue) }
         } else {
             items.append(MenuEntry("Запускаю движок…"))
         }
@@ -157,6 +158,13 @@ public enum MenuModel {
         items.append(.separator)
         items.append(MenuEntry(recording ? "Выход (запись будет остановлена и сохранена)" : "Выход", .quit))
         return items
+    }
+
+    /// «Очередь обработки: 2» с перечнем; nil — показывать нечего (пусто или идёт одна работа: она в строке статуса).
+    static func queueEntry(_ status: EngineStatus) -> MenuEntry? {
+        guard let queue = status.queue, queue.contains(where: { $0.state != "running" }) else { return nil }
+        let why = status.meeting.map { " — ждёт: \($0)" } ?? ""
+        return MenuEntry("Очередь обработки: \(queue.count)\(why)", children: queue.map { MenuEntry($0.title) })
     }
 
     static func sessionEntry(_ s: SessionInfo) -> MenuEntry {

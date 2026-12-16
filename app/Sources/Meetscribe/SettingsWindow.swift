@@ -75,6 +75,13 @@ final class SettingsModel: ObservableObject {
     @Published var termsError: String?
     @Published var termsNote: String?
     @Published var termsBusy = false
+    // Качество: громкость перед распознаванием, строгие правила глоссария, итоги с проверкой цитат
+    @Published var normalizeSound = false
+    @Published var glossaryStrict = false
+    @Published var summaryChecked = false
+    @Published var summaryContinuity = false
+    @Published var weakVoicePercent = 70
+    @Published var fallbackModelText = ""
     /// Выбрана «другая модель», а её имя ещё не вписано: в настройках такого состояния нет, держим его здесь.
     private var llmOtherPending = false
     @Published var rawKeepDays = 0
@@ -412,6 +419,81 @@ final class SettingsModel: ObservableObject {
                           : "Термины исправляться не будут: стенограмма останется такой, как её распознала модель. " + Self.nextRunNote)
     }
 
+    // MARK: качество стенограммы и итогов
+
+    static let normalizeKey = "asr.normalize"
+    static let strictKey = "postprocess.glossary_v2"
+    static let summaryModeKey = "summary.mode"
+    static let continuityKey = "summary.continuity"
+    static let weakVoiceKey = "speakers.weak_voice_threshold"
+    static let fallbackKey = "summary.local_fallback_model"
+
+    /// Движок из приложения старой сборки этих настроек не знает — тогда их и не показываем.
+    var knowsQuality: Bool { snapshot?.has(Self.summaryModeKey) == true }
+
+    func setNormalize(_ on: Bool) {
+        guard normalizeSound != on else { return }
+        normalizeSound = on
+        setTerms(Self.normalizeKey, on ? "true" : "false",
+                 note: (on ? "Громкость будет выравниваться в копии звука для распознавания. "
+                           : "Распознавание пойдёт по звуку как есть. ") + Self.nextRunNote)
+    }
+
+    func setStrict(_ on: Bool) {
+        guard glossaryStrict != on else { return }
+        glossaryStrict = on
+        setTerms(Self.strictKey, on ? "true" : "false",
+                 note: (on ? "Строгие правила глоссария включены. " : "Глоссарий работает по прежним правилам. ") + Self.nextRunNote)
+    }
+
+    /// Настройки итогов: читаются заново на каждую встречу, движок перезапускать не нужно.
+    private func setSummaryOption(_ key: String, _ value: String, note: String) {
+        summaryError = nil
+        summaryNote = nil
+        EngineCLI.async(config, ["config", "set", key, value]) { [weak self] out in
+            guard let self else { return }
+            if let snap = out.decode(ConfigSnapshot.self) {
+                self.adopt(snap, key: key)
+                self.summaryNote = note
+            } else {
+                self.summaryError = out.failure
+                if let old = self.snapshot { self.adopt(old, key: key) }
+            }
+        }
+    }
+
+    func setSummaryChecked(_ on: Bool) {
+        guard summaryChecked != on else { return }
+        summaryChecked = on
+        setSummaryOption(Self.summaryModeKey, on ? "v2" : "classic",
+                         note: on ? "Итоги — с проверкой цитат, со следующей встречи." : "Итоги — прежним способом, со следующей встречи.")
+    }
+
+    func setContinuity(_ on: Bool) {
+        guard summaryContinuity != on else { return }
+        summaryContinuity = on
+        setSummaryOption(Self.continuityKey, on ? "true" : "false",
+                         note: on ? "В итогах появится раздел «С прошлой встречи»." : "Прошлые итоги учитываться не будут.")
+    }
+
+    func setWeakVoice(_ percent: Int) {
+        let value = min(95, max(40, percent))
+        guard weakVoicePercent != value else { return }
+        weakVoicePercent = value
+        setSummaryOption(Self.weakVoiceKey, String(format: "%.2f", Double(value) / 100),
+                         note: "Голос, похожий на образец меньше чем на \(value)%, считается опознанным неуверенно.")
+    }
+
+    var fallbackPending: Bool { snapshot.map { fallbackModelText != $0.string(Self.fallbackKey) } ?? false }
+
+    func saveFallbackModel() {
+        guard fallbackPending else { return }
+        let value = fallbackModelText.trimmingCharacters(in: .whitespacesAndNewlines)
+        setSummaryOption(Self.fallbackKey, value,
+                         note: value.isEmpty ? "Запасной модели нет: при нехватке памяти итоги подождут."
+                                             : "Запасная модель: \(value). Сама она не скачивается.")
+    }
+
     func saveGlossaryPath() {
         let value = glossaryPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard glossaryPending, !value.isEmpty else { return }
@@ -618,7 +700,7 @@ final class SettingsModel: ObservableObject {
     /// Поля ввода и их ключи: несохранённый текст в них не затирается, когда сохраняется что-то другое.
     private static let textFields: [(ReferenceWritableKeyPath<SettingsModel, String>, String)] = [
         (\.selfName, selfNameKey), (\.recordings, recordingsKey), (\.glossaryPath, glossaryKey),
-        (\.llmModelText, llmModelKey), (\.llmURLText, llmURLKey),
+        (\.llmModelText, llmModelKey), (\.llmURLText, llmURLKey), (\.fallbackModelText, fallbackKey),
     ]
 
     /// Принимает снимок настроек от движка. key — что сейчас сохранялось: его поле берётся из снимка.
@@ -656,6 +738,12 @@ final class SettingsModel: ObservableObject {
         glossaryPath = snap.string(Self.glossaryKey)
         glossaryEnabled = snap.bool("postprocess.glossary_enabled")
         llmEnabled = snap.bool("postprocess.llm.enabled")
+        normalizeSound = snap.has(Self.normalizeKey) && snap.string(Self.normalizeKey) != "off"
+        glossaryStrict = snap.bool(Self.strictKey)
+        summaryChecked = snap.string(Self.summaryModeKey) == "v2"
+        summaryContinuity = snap.bool(Self.continuityKey)
+        if snap.has(Self.weakVoiceKey) { weakVoicePercent = Int((snap.double(Self.weakVoiceKey) * 100).rounded()) }
+        fallbackModelText = snap.string(Self.fallbackKey)
         llmModelText = snap.string(Self.llmModelKey)
         llmURLText = snap.string(Self.llmURLKey)
         llmInfo = snap.llmFix
@@ -740,6 +828,7 @@ struct SettingsView: View {
         case .recognition:
             Form {
                 ModelsSection(model: model, downloads: model.downloads)
+                if model.knowsQuality { SoundSection(model: model) }
                 TermsSection(model: model)
             }
         case .summary: Form { SummarySection(model: model, downloads: model.downloads) }
@@ -901,6 +990,7 @@ struct SummarySection: View {
             } else if model.modelsError == nil {
                 Text("Читаю настройки итогов…").foregroundStyle(.secondary)
             }
+            if model.knowsQuality { SummaryQuality(model: model) }
             let mine = downloads.lastID != nil && model.summary?.backends.contains { $0.model?.id == downloads.lastID } == true
             if let e = model.summaryError ?? (mine ? downloads.error : nil) {
                 Text(e).font(.callout).foregroundStyle(.red).textSelection(.enabled)
@@ -1105,6 +1195,52 @@ struct ModelsSection: View {
     }
 }
 
+/// Звук перед распознаванием.
+struct SoundSection: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        Section {
+            Toggle("Выравнивать громкость перед распознаванием",
+                   isOn: Binding(get: { model.normalizeSound }, set: { model.setNormalize($0) }))
+                .disabled(model.termsBusy)
+            Text("Тихие участки поднимаются к громким, гул срезается — только в копии звука для распознавания. Записи и mp3 не меняются, голоса сверяются по обычному звуку. Помогает ли это на ваших встречах, покажет бенчмарк; пока он не подтвердил пользу, лучше оставить выключенным.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        } header: {
+            Text("Звук")
+        }
+    }
+}
+
+/// Как пишутся итоги: прежним способом или с проверкой цитат, и что к этому относится.
+struct SummaryQuality: View {
+    @ObservedObject var model: SettingsModel
+
+    var body: some View {
+        Picker("Как писать", selection: Binding(get: { model.summaryChecked }, set: { model.setSummaryChecked($0) })) {
+            Text("Прежний способ").tag(false)
+            Text("С проверкой цитат").tag(true)
+        }
+        Text("С проверкой цитат модель только выписывает решения и задачи с дословной цитатой, а программа сверяет каждую со стенограммой: пункт без цитаты отбрасывается, исполнитель и срок без опоры в тексте убираются, сомнительное собирается в раздел «Что проверить по аудиозаписи». Если способ не сработал, пишутся прежние итоги.")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Stepper("Голос опознан неуверенно, если сходство ниже \(model.weakVoicePercent)%",
+                value: Binding(get: { model.weakVoicePercent }, set: { model.setWeakVoice($0) }), in: 40...95, step: 5)
+        if model.summaryChecked {
+            Toggle("Помнить открытые вопросы прошлой встречи с той же темой",
+                   isOn: Binding(get: { model.summaryContinuity }, set: { model.setContinuity($0) }))
+        }
+        HStack {
+            Text("Запасная модель").frame(width: 120, alignment: .leading)
+            TextField("Запасная модель", text: $model.fallbackModelText, prompt: Text("нет — ждать памяти"))
+                .labelsHidden().textFieldStyle(.roundedBorder)
+                .onSubmit { model.saveFallbackModel() }
+            if model.fallbackPending { Button("Сохранить") { model.saveFallbackModel() } }
+        }
+        Text("Для способа «модель на этом Mac»: модель поменьше, которая пишет итоги, когда основной не хватает памяти. Вписывается имя скачанной модели из кэша; сама она не скачивается.")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// Термины: глоссарий (файл), правка по нему после распознавания и проход локальной языковой модели.
 struct TermsSection: View {
     @ObservedObject var model: SettingsModel
@@ -1114,6 +1250,12 @@ struct TermsSection: View {
             Toggle("Исправлять термины по глоссарию", isOn: Binding(get: { model.glossaryEnabled }, set: { model.setGlossaryEnabled($0) }))
             Text("После распознавания слова, записанные на слух («пеликен»), заменяются написанием из глоссария («Pelican»): точно — по вариантам «как слышится», и по созвучию. О слове, в котором программа не уверена, она спросит: меню встречи → «Что это за слово?». Текст до правки остаётся рядом со стенограммой (.raw.txt).")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if model.knowsQuality {
+                Toggle("Строгие правила глоссария", isOn: Binding(get: { model.glossaryStrict }, set: { model.setStrict($0) }))
+                    .disabled(!model.glossaryEnabled)
+                Text("Короткие варианты (до 5 букв) — только точное совпадение; вариант, который сам обычное русское слово, не заменяется, пока не помечен context_only; имена участников встречи по созвучию не правятся.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 TextField("Файл глоссария", text: $model.glossaryPath)
                     .labelsHidden().textFieldStyle(.roundedBorder)

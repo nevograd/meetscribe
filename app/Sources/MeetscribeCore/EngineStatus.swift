@@ -44,6 +44,38 @@ public enum EngineState: String, Codable, Sendable {
     case idle, recording, processing, error
 }
 
+/// Работа в очереди обработки (поле `queue` статуса движка, см. jobqueue.py).
+public struct QueueItem: Codable, Equatable, Sendable {
+    public var session: String
+    /// transcript — стенограмма, summary — итоги.
+    public var job: String
+    /// running — идёт, waiting — ждёт своей очереди, deferred — отложена, причина в reason.
+    public var state: String
+    public var message: String?
+    public var reason: String?
+
+    public init(session: String, job: String, state: String, message: String? = nil, reason: String? = nil) {
+        self.session = session
+        self.job = job
+        self.state = state
+        self.message = message
+        self.reason = reason
+    }
+
+    /// «08.12.2026 11:02 — Тема: итоги — отложено (идёт встреча)».
+    public var title: String {
+        let what = job == "summary" ? "итоги" : "стенограмма"
+        let how: String
+        switch state {
+        case "running": how = "идёт"
+        case "deferred": how = "отложено"
+        default: how = "в очереди"
+        }
+        let note = [reason, message].compactMap { $0 }.first { !$0.isEmpty }
+        return "\(SessionInfo.prettyName(session)): \(what) — \(how)" + (note.map { " (\($0))" } ?? "")
+    }
+}
+
 /// Строка, которую `meetscribe watch --status-json` пишет в stdout (см. daemon.py).
 public struct EngineStatus: Codable, Equatable, Sendable {
     public var state: EngineState
@@ -55,19 +87,26 @@ public struct EngineStatus: Codable, Equatable, Sendable {
     public var autoRecord: Bool?
     /// Чем занят движок в состоянии processing: "summary" — пишет итоги встречи; nil — делает стенограмму.
     public var job: String?
+    /// Почему тяжёлая обработка сейчас ждёт (идёт встреча); nil — не ждёт.
+    public var meeting: String?
+    /// Очередь обработки: что идёт, что ждёт, что отложено. nil — движок старый и о ней не сообщает.
+    public var queue: [QueueItem]?
     public var event: String?
     public var data: [String: JSONValue]?
     public var ts: String?
 
     enum CodingKeys: String, CodingKey {
-        case state, session, since, progress, message, event, data, ts, job
+        case state, session, since, progress, message, event, data, ts, job, meeting, queue
         case pausedUntil = "paused_until"
         case autoRecord = "auto_record"
     }
 
     public init(state: EngineState, session: String? = nil, since: String? = nil, progress: Double? = nil,
                 message: String? = nil, pausedUntil: String? = nil, autoRecord: Bool? = nil, job: String? = nil,
-                event: String? = nil, data: [String: JSONValue]? = nil, ts: String? = nil) {
+                event: String? = nil, data: [String: JSONValue]? = nil, ts: String? = nil,
+                meeting: String? = nil, queue: [QueueItem]? = nil) {
+        self.meeting = meeting
+        self.queue = queue
         self.job = job
         self.state = state
         self.session = session
@@ -137,6 +176,13 @@ public enum StatusPresenter {
         return "Автозапись на паузе"
     }
 
+    /// Работа начата, но ждёт памяти или конца встречи: движок сообщает об этом словами «отложено: …».
+    public static func deferredReason(_ s: EngineStatus) -> String? {
+        let mark = "отложено: "
+        guard s.state == .processing, let m = s.message, m.hasPrefix(mark) else { return nil }
+        return String(m.dropFirst(mark.count))
+    }
+
     /// Строка статуса в меню.
     public static func line(_ s: EngineStatus, now: Date = Date(), timeZone: TimeZone = .current) -> String {
         switch s.state {
@@ -144,6 +190,9 @@ public enum StatusPresenter {
             if let start = parseDate(s.since) { return "● Запись \(duration(now.timeIntervalSince(start)))" }
             return "● Запись"
         case .processing:
+            if let reason = deferredReason(s) {
+                return "\(s.job == "summary" ? "Итоги" : "Обработка") \(s.session ?? ""): отложено — \(reason)"
+            }
             if s.job == "summary" {
                 let step = s.message.flatMap { $0.isEmpty || $0 == "пишу итоги" ? nil : " (\($0))" } ?? ""
                 return "Пишу итоги \(s.session ?? "")…\(step)"

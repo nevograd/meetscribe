@@ -350,6 +350,40 @@ private func isDraft(_ engine: EngineConfig) -> Bool {
     _ = wait("возврат прохода", { !m.termsBusy && config()?.bool("postprocess.llm.enabled") == llmOn0 })
     check(m.llmEnabled == llmOn0, "проход языковой модели возвращён")
 
+    print("качество стенограммы и итогов:")
+    check(m.knowsQuality, "движок знает настройки качества")
+    let sound0 = m.normalizeSound, strict0 = m.glossaryStrict
+    m.setNormalize(!sound0)
+    _ = wait("выравнивание громкости", { !m.termsBusy && (config()?.string("asr.normalize") != "off") == !sound0 })
+    check(m.normalizeSound == !sound0 && m.termsError == nil, "выравнивание громкости переключено: \(config()?.string("asr.normalize") ?? "")")
+    m.setNormalize(sound0)
+    _ = wait("возврат громкости", { !m.termsBusy && (config()?.string("asr.normalize") != "off") == sound0 })
+    m.setStrict(!strict0)
+    _ = wait("строгие правила", { !m.termsBusy && config()?.bool("postprocess.glossary_v2") == !strict0 })
+    check(m.glossaryStrict == !strict0 && m.termsError == nil, "строгие правила глоссария переключены")
+    m.setStrict(strict0)
+    _ = wait("возврат правил", { !m.termsBusy && config()?.bool("postprocess.glossary_v2") == strict0 })
+    let checked0 = m.summaryChecked, weak0 = m.weakVoicePercent
+    m.setSummaryChecked(!checked0)
+    _ = wait("способ итогов", { m.summaryNote != nil && config()?.string("summary.mode") == (checked0 ? "classic" : "v2") })
+    check(m.summaryChecked == !checked0 && m.summaryError == nil, "итоги: \(config()?.string("summary.mode") ?? "")")
+    m.setSummaryChecked(checked0)
+    _ = wait("возврат способа", { config()?.string("summary.mode") == (checked0 ? "v2" : "classic") })
+    m.setWeakVoice(60)
+    _ = wait("порог голоса", { config()?.double("speakers.weak_voice_threshold") == 0.6 })
+    check(m.weakVoicePercent == 60 && m.summaryError == nil, "порог неуверенного голоса — 60%")
+    m.setWeakVoice(weak0)
+    _ = wait("возврат порога", { Int(((config()?.double("speakers.weak_voice_threshold") ?? 0) * 100).rounded()) == weak0 })
+    m.fallbackModelText = "proverka/model-4B"
+    check(m.fallbackPending, "имя запасной модели вписано — помечено несохранённым")
+    m.saveFallbackModel()
+    _ = wait("запасная модель", { config()?.string("summary.local_fallback_model") == "proverka/model-4B" && !m.fallbackPending })
+    check(m.summaryNote?.contains("не скачивается") == true, "запасная модель записана: «\(m.summaryNote ?? "")»")
+    m.fallbackModelText = ""
+    m.saveFallbackModel()
+    _ = wait("убрать запасную", { config()?.string("summary.local_fallback_model") == "" })
+    check(m.weakVoicePercent == weak0 && m.summaryChecked == checked0 && m.fallbackModelText.isEmpty, "всё возвращено")
+
     print("модель распознавания:")
     if let other = m.models.first(where: { !$0.selected && $0.downloaded && $0.blocker == nil }) {
         m.choose(other)

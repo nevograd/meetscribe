@@ -198,6 +198,9 @@ public struct ConfigSnapshot: Codable, Equatable, Sendable {
     public func limit(_ key: String, default fallback: Int) -> Int { limits?[key] ?? fallback }
     public func bool(_ key: String) -> Bool { values[key]?.bool ?? false }
     public func int(_ key: String) -> Int { values[key]?.int ?? 0 }
+    public func double(_ key: String) -> Double { values[key]?.number ?? 0 }
+    /// Знает ли движок такую настройку (старый — нет: тогда и показывать её незачем).
+    public func has(_ key: String) -> Bool { values[key] != nil }
     /// Глоссарий: где лежит и что в нём; nil — движок старый и о глоссарии не сообщает.
     public var glossary: GlossaryInfo? { GlossaryInfo.parse(values["glossary"]) }
     public var llmFix: LlmFixInfo { LlmFixInfo.parse(values["llm_fix"]) }
