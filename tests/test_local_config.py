@@ -52,7 +52,7 @@ def test_personal_lists_are_written_to_the_local_file_only(tmp_path):
                           "paths.glossary", "postprocess.glossary_enabled", "postprocess.glossary_v2",
                           "postprocess.llm.enabled", "speakers.weak_voice_threshold", "asr.normalize",
                           "postprocess.llm.backend", "postprocess.llm.model", "postprocess.llm.base_url",
-                          "summary.mode", "summary.continuity", "summary.local_fallback_model",
+                          "summary.mode", "summary.continuity", "summary.local_fallback_model", "summary.share_glossary",
                           "summary.enabled", "summary.backend", "summary.claude_model",
                           "summary.openai_model", "summary.openai_base_url",
                           "summary.deepseek_model", "summary.deepseek_base_url"}

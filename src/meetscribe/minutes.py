@@ -42,7 +42,9 @@ from .util import now_iso, read_json, write_json_atomic, write_text_atomic
 BACKENDS = ("claude", "openai", "deepseek", "local")
 EXIT_NOTHING = 4               # код выхода `meetscribe summary`, когда писать было нечего: итоги уже есть или встреча пуста
 CHUNK_CHARS = 9_000            # часть стенограммы для конспекта, когда модель не читает её целиком
-MAX_TERMS = 80
+MAX_TERMS = 120     # терминов в глоссарии бывает полсотни и имён полтора десятка: запас почти вдвое (~500 токенов)
+# Внешние способы: текст стенограммы уходит с этого Mac (правило 12)
+EXTERNAL = ("claude", "openai", "deepseek")
 
 
 class MinutesError(Exception):
@@ -149,21 +151,46 @@ def header(meeting: dict, low_speech_s: float = LOW_SPEECH_S, title: str = "") -
             + (f"Участники: {', '.join(people)}.\n" if people else ""))
 
 
-def terms(cfg) -> list[str]:
-    """Правильные написания названий из настроек — модель по ним поправит ослышки распознавания."""
+def terms(cfg, backend=None) -> list[str]:
+    """Правильные написания терминов и имён — модель по ним поправит ослышки распознавания. Берутся из глоссария
+    (glossary.yaml; пока файла нет — из прежних ключей [asr] glossary и replacements). Глоссарий читается в момент
+    вызова: этот модуль — только стандартная библиотека, а пакет YAML нужен лишь здесь; не прочитался — прежние ключи.
+    backend — способ (объект или имя; по умолчанию из настроек). Внешнему способу — программе или службе — список
+    глоссария уходит, только если владелец разрешил ([summary] share_glossary): в нём настоящие рабочие названия и
+    имена. Без разрешения внешний способ получает то же, что и раньше, — прежние ключи."""
+    name = getattr(backend, "name", backend) or cfg.summary.backend
+    found = glossary_terms(cfg) if name not in EXTERNAL or cfg.summary.share_glossary else None
+    if found is None:
+        found = list(cfg.asr.glossary) + [r.get("to", "") for r in cfg.asr.replacements if isinstance(r, dict)]
     out: list[str] = []
-    for t in list(cfg.asr.glossary) + [r.get("to", "") for r in cfg.asr.replacements if isinstance(r, dict)]:
-        if t and t not in out:
+    seen: set[str] = set()
+    for t in found:
+        key = " ".join(str(t).split()).lower().replace("ё", "е")
+        if key and key not in seen:
+            seen.add(key)
             out.append(t)
     return out[:MAX_TERMS]
 
 
-def context(meeting: dict, cfg) -> str:
+def glossary_terms(cfg) -> list[str] | None:
+    """Термины (правильные написания) и имена из файла глоссария; None — файла нет или он не прочитался."""
+    if not cfg.glossary_path.exists():
+        return None                                # пока файла нет — прежние ключи [asr], как раньше
+    try:
+        from . import glossary as gloss            # пакет YAML — только в момент вызова (правило 1)
+
+        g = gloss.load(cfg)
+    except Exception:  # noqa: BLE001 - нет пакета YAML (песочница чата) или ошибка в файле: итоги — без глоссария
+        return None
+    return g.canonicals() + list(g.people)
+
+
+def context(meeting: dict, cfg, backend=None) -> str:
     people = participants(meeting, cfg.speakers.min_person_speech_s)
     lines = [f"Встреча: {when_text(meeting)}; длительность {duration_text(meeting.get('duration_s') or 0)}"
              + (f"; приложение: {meeting['app']}" if meeting.get("app") else "") + ".",
              f"Участники (как подписаны в стенограмме): {', '.join(people) or 'не определены'}."]
-    known = terms(cfg)
+    known = terms(cfg, backend)
     if known:
         lines.append("Названия, которые могут звучать на встрече (правильное написание): " + ", ".join(known) + ".")
     return "\n".join(lines)
@@ -271,7 +298,7 @@ def fit_notes(backend, head: str, notes: list[str], progress: Callable[[str], No
 def compose(backend, meeting: dict, cfg, progress: Callable[[str], None] = lambda m: None) -> str:
     """Текст разделов от модели: одним запросом, а если стенограмма для модели велика — через конспекты частей."""
     lines = transcript_lines(meeting)
-    head = context(meeting, cfg)
+    head = context(meeting, cfg, backend)
     total = sum(len(x) + 1 for x in lines)
     if backend.whole or total <= getattr(backend, "max_chars", 0):
         progress("пишу итоги")

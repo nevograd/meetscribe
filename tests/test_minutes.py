@@ -128,6 +128,53 @@ def test_summary_is_written_from_the_whole_transcript(cfg):
     assert summary_path(sd).name == f"{NAME}_итоги.md"
 
 
+GLOSSARY = """\
+terms:
+  - canonical: 8Wave
+    aliases: [эйтвэйв]
+  - canonical: Mango
+people: [Мария]
+"""
+
+
+def test_summary_model_gets_terms_and_names_from_the_glossary(cfg, program, tmp_path, capsys):
+    """Модель на этом Mac получает термины и имена из glossary.yaml. Внешний способ — прежние ключи [asr], пока
+    владелец не разрешил отдавать ему глоссарий ([summary] share_glossary): там настоящие рабочие названия."""
+    conf = cfg.root / "config.toml"
+    conf.write_text(conf.read_text(encoding="utf-8") + '[asr]\nglossary = ["Pelican"]\n', encoding="utf-8")
+    cfg = load_config(conf)
+    assert minutes.terms(cfg, "local") == ["Pelican"]                 # файла глоссария нет — как раньше
+    cfg.glossary_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg.glossary_path.write_text(GLOSSARY, encoding="utf-8")
+    assert minutes.terms(cfg, "local") == ["8Wave", "Mango", "Мария"]
+    assert minutes.terms(cfg, "claude") == minutes.terms(cfg, "openai") == ["Pelican"]
+
+    sd = session(cfg)
+    be = FakeBackend()
+    minutes.write(sd, cfg, be)
+    assert "правильное написание): 8Wave, Mango, Мария." in be.calls[0][1]
+
+    ext = _with_program(cfg, program)                                 # внешняя программа: глоссарий не уходит
+    minutes.write(sd, ext, force=True)
+    stdin = read_json(tmp_path / "program.json")["stdin"]
+    assert "правильное написание): Pelican." in stdin and "8Wave" not in stdin and "Мария" not in stdin.split("Стенограмма")[0]
+    assert main(["--config", str(conf), "summary-backend", "terms", "claude", "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["terms"] == ["Pelican"] and shown["external"] and "share_glossary = false" in shown["source"]
+
+    conf.write_text(conf.read_text(encoding="utf-8").replace("[summary]\n", "[summary]\nshare_glossary = true\n"),
+                    encoding="utf-8")
+    allowed = load_config(conf)
+    minutes.write(sd, allowed, force=True)
+    assert "правильное написание): 8Wave, Mango, Мария." in read_json(tmp_path / "program.json")["stdin"]
+    assert minutes.terms(allowed, "claude") == ["8Wave", "Mango", "Мария"]
+
+    cfg.glossary_path.write_text("terms:\n" + "".join(f"  - canonical: Term{i}\n" for i in range(150)), encoding="utf-8")
+    assert len(minutes.terms(cfg, "local")) == minutes.MAX_TERMS
+    cfg.glossary_path.write_text("terms: [", encoding="utf-8")       # файл с ошибкой — итоги пишутся без него
+    assert minutes.terms(cfg, "local") == ["Pelican"]
+
+
 def test_existing_summary_is_kept_unless_forced(cfg):
     sd = session(cfg)
     summary_path(sd).write_text("правил руками\n", encoding="utf-8")

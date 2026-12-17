@@ -303,10 +303,26 @@ def cmd_summary_backend(cfg: Config, args) -> int:
 
     check  — настоящий короткий запрос к способу (текста встреч в нём нет); код 0 — отвечает, 1 — нет;
     key    — сохранить ключ службы в связке ключей macOS; ключ читается из stdin, в аргументах его нет;
-    forget — убрать ключ из связки.
+    forget — убрать ключ из связки;
+    terms  — какие термины и имена уйдут этому способу вместе с текстом стенограммы (minutes.terms).
     Сам ключ эта команда никогда не печатает.
     """
     from . import keys, minutes
+    if args.action == "terms":
+        sent = minutes.terms(cfg, args.backend)
+        own = minutes.glossary_terms(cfg) or []
+        source = ("глоссарий" if args.backend not in minutes.EXTERNAL or cfg.summary.share_glossary
+                  else "прежние ключи [asr] glossary и replacements (глоссарий внешним способам не отдаётся: "
+                       "[summary] share_glossary = false)")
+        if args.json:
+            print(json.dumps({"backend": args.backend, "terms": sent, "source": source,
+                              "glossary_terms": len(own), "external": args.backend in minutes.EXTERNAL},
+                             ensure_ascii=False))
+        else:
+            print(f"{args.backend}: {len(sent)} — источник: {source}")
+            for t in sent:
+                print(f"  {t}")
+        return 0
     if args.action == "check":
         res = minutes.check(cfg, args.backend)
         print(json.dumps(res, ensure_ascii=False))
@@ -1095,9 +1111,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--request", action="store_true", help="не писать самой, а оставить заявку движку")
     p.set_defaults(fn=cmd_summary)
     p = sub.add_parser("summary-backend", help="способ, которым пишутся итоги: проверить связь, сохранить или убрать ключ службы")
-    p.add_argument("action", choices=["check", "key", "forget"],
-                   help="check — короткий проверочный запрос; key — ключ службы из stdin в связку ключей; forget — убрать ключ")
-    p.add_argument("backend", help="check: claude, openai, deepseek, local; key и forget: openai, deepseek")
+    p.add_argument("action", choices=["check", "key", "forget", "terms"],
+                   help="check — короткий проверочный запрос; key — ключ службы из stdin в связку ключей; forget — убрать "
+                        "ключ; terms — какие термины и имена уйдут способу вместе со стенограммой")
+    p.add_argument("backend", help="check и terms: claude, openai, deepseek, local; key и forget: openai, deepseek")
+    p.add_argument("--json", action="store_true", help="для terms: ответ одной строкой JSON")
     p.set_defaults(fn=cmd_summary_backend)
     p = sub.add_parser("request", help="поставить заявку на транскрибацию (подхватит демон)")
     p.add_argument("session")

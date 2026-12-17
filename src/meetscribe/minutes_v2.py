@@ -753,7 +753,7 @@ def compose(backend, meeting: dict, cfg, progress: Callable[[str], None] = lambd
     quote_score, duplicate_score = scfg.quote_score * 100, scfg.duplicate_score * 100
     labels = minutes.labels(meeting)
     people = minutes.participants(meeting, cfg.speakers.min_person_speech_s)
-    head = minutes.context(meeting, cfg)
+    head = minutes.context(meeting, cfg, backend)
     doubtful = quality.doubtful_words(quality_report)
     weak = {}
     for key, info in meeting.get("speakers", {}).items():
@@ -815,7 +815,7 @@ def compose(backend, meeting: dict, cfg, progress: Callable[[str], None] = lambd
         if answer is None:
             writer["state"] = "failed"
         else:
-            res = apply_writer(answer, items, people, minutes.terms(cfg), proper)
+            res = apply_writer(answer, items, people, minutes.terms(cfg, backend), proper)
             title, summary = res.pop("title"), res.pop("summary")
             topics = res.pop("topics")
             writer.update(state="ok", topics=[t for t, _ in topics], **res)
