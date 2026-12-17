@@ -273,7 +273,7 @@ def test_bias_is_measured_against_the_same_model_with_glossary(talk):
     assert c["outside"][0] > c["outside"][1]                       # вставка испортила обычный текст
     assert c["checks"] == {"windows": False, "outside": False} and not c["rule_met"]
     shown = asrbench.report(res)
-    assert "против gigaam+glossary" in shown and "подсветку не включать" in shown and "вес 4, записей 2" in shown
+    assert "против gigaam+glossary" in shown and "подсказку не включать" in shown and "вес 4, записей 2" in shown
     rows = list(csv.DictReader(open(cfg.root / "out" / "bench_consensus.csv", encoding="utf-8")))
     assert rows[2]["bias"] == "canonical@4:2" and rows[2]["terms_extra"] == "1"
 
@@ -287,4 +287,58 @@ def test_window_past_the_end_of_the_recording_is_left_out(talk):
     assert res["empty_windows"] == [3] and res["systems"]["gigaam"]["windows"][2] is None
     assert res["systems"]["gigaam"]["estimate"]["n"] == 2                  # среднее — только по окнам с речью
     assert any("окно 3: ни одна система ничего не распознала" in m for m in said)
-    assert "из них пустых (в оценку не идут): 3" in asrbench.report(res)
+    shown = asrbench.report(res)
+    assert "из них пустых (в оценку не идут): 3" in shown and "своих слов" in shown
+    assert res["systems"]["gigaam"]["own_words"]["share"] is not None
+
+
+def test_qwen_gets_glossary_terms_in_its_request(tmp_path, monkeypatch):
+    """У Qwen3-ASR «+bias» — правильные написания терминов в запросе модели, без способа и веса."""
+    assert asrbench.parse_system("qwen3_asr_0.6b+bias+glossary") == ("qwen3_asr_0.6b", True, False, ("context", None))
+    for bad in ("qwen3_asr_0.6b+bias@3", "qwen3_asr_0.6b+bias-aliases", "parakeet+bias", "gigaam_multilingual_ctc+bias"):
+        with pytest.raises(asrbench.BenchError):
+            asrbench.parse_system(bad)
+    g = gloss.loads(GLOSSARY + "  - canonical: Mango\nexceptions: [mango]\n")
+    b = asrbench.bias_setup(None, g, ("context", None))
+    assert b == {"mode": "context", "weight": 0.0, "phrases": ["Pelican", "walnut"]}      # исключения не идут
+    assert asrbench._bias_label(b) == "context"
+
+    from meetscribe.asr import qwen3
+
+    asked = []
+
+    class Session:
+        def transcribe(self, sound, language=None, context=""):
+            asked.append(context)
+            return type("R", (), {"text": "смотрим Pelican", "truncated": False})()
+
+    model = qwen3.Qwen3Asr(type("C", (), {"language": "ru"})())
+    model._session = Session()
+    monkeypatch.setattr(qwen3, "read_wav16", lambda wav: [0.0] * 16000 * 3)
+    assert model.set_bias(b["phrases"], 0) == {"phrases": 2, "weight": 0.0, "chars": len("Pelican, walnut")}
+    words = model.transcribe_segments(tmp_path / "x.wav", [(0.0, 2.0)])
+    assert asked == ["Pelican, walnut"] and [w.text for w in words] == ["смотрим", "Pelican"]
+    model.set_bias([], 0)
+    model.transcribe_segments(tmp_path / "x.wav", [(0.0, 2.0)])
+    assert asked[-1] == ""                                                    # подсказку можно снять
+
+
+def test_words_nobody_else_wrote_are_counted():
+    mine = "mango pelican walnut апельсин матвей созвон".split()
+    others = ["mango pelican апельсин матвей".split(), "mango walnut апельсин".split()]
+    assert asrbench.own_words(mine, others) == 1                              # «созвон» не написал никто
+    assert asrbench.own_words(mine, []) == 0 and asrbench.own_words([], others) == 0
+
+
+def test_multilingual_candidate_is_described_and_not_downloaded(tmp_path, monkeypatch):
+    from meetscribe.asr import get_backend
+    from meetscribe.config import AsrCfg
+
+    monkeypatch.setenv("MEETSCRIBE_TRIAL", str(tmp_path / "trial"))
+    c = trial.get("gigaam_multilingual_ctc")
+    assert trial.is_candidate(c.id) and len(c.revision) == 40 and "multilingual_ctc.onnx" in c.files
+    assert asrbench.parse_system("gigaam_multilingual_ctc+glossary") == ("gigaam_multilingual_ctc", True, False, None)
+    asr = get_backend(AsrCfg(backend=c.id))
+    assert asr.name == c.id
+    with pytest.raises(RuntimeError, match="не скачана"):
+        asr._load_asr()

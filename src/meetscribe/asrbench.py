@@ -3,10 +3,11 @@
     meetscribe bench --audio <папка встречи> --systems gigaam,gigaam+glossary,gigaam+norm,parakeet,whisper
     meetscribe bench --protocol tests/fixtures/protocol.yaml
 
-Система — это модель и то, что с ней сделано: `<модель>[+glossary][+norm]`. Модели: gigaam (v3, модель приложения),
-parakeet, whisper и кандидаты из trial.py — gigaam_v4_rnnt, gigaam_v4_ctc (у обоих есть вариант _raw, «сырой»
-вывод без пунктуации) и qwen3_asr_0.6b. +glossary — после правки по глоссарию, +norm — по копии звука с
-выровненной громкостью.
+Система — это модель и то, что с ней сделано: `<модель>[+glossary][+norm][+bias]`. Модели: gigaam (v3, модель
+приложения), parakeet, whisper и кандидаты из trial.py — gigaam_v4_rnnt, gigaam_v4_ctc (у обоих есть вариант _raw,
+«сырой» вывод без пунктуации), gigaam_multilingual_ctc и qwen3_asr_0.6b. +glossary — после правки по глоссарию,
++norm — по копии звука с выровненной громкостью, +bias — подсказка терминами: у GigaAM подсветка в декодере
+(asr/bias.py), у Qwen3-ASR термины глоссария в запросе модели.
 
 Как устроен прогон:
   • каждая модель работает в отдельном процессе, по одной: память возвращается системе, пик виден точно; кандидаты —
@@ -54,10 +55,12 @@ BASES = {
     "gigaam_v4_ctc": ("gigaam_v4_ctc", "gigaam_v4"), "gigaam_v4_ctc_raw": ("gigaam_v4_ctc_raw", "gigaam_v4"),
     "parakeet": ("parakeet", "parakeet"),
     "qwen3_asr_0.6b": ("qwen3_asr_0.6b", "qwen3_asr"),
+    "gigaam_multilingual_ctc": ("gigaam_multilingual_ctc", "gigaam_multilingual"),
     "whisper": ("whisper_mlx", "whisper"),
 }
 DEFAULT_SYSTEMS = ("gigaam", "gigaam+glossary", "gigaam+norm", "parakeet", "whisper")
 BIASABLE = ("gigaam", "gigaam_v4_rnnt", "gigaam_v4_rnnt_raw")      # подсветка терминов — только у декодеров RNN-T
+CONTEXTUAL = ("qwen3_asr_0.6b",)        # у этих «+bias» — термины глоссария в запросе модели (без веса)
 BIAS_SHARE = 6 / 8                      # правило для подсветки: полнота терминов выше хотя бы в 6 окнах из 8
 _BIAS = re.compile(r"bias(?:-(canonical|aliases|both))?(?:@(\d+(?:\.\d+)?))?")
 CURRENT = "gigaam"                      # модель приложения: с ней сравнивают кандидатов
@@ -73,17 +76,23 @@ def parse_system(name: str) -> tuple[str, bool, bool, tuple | None]:
     """«gigaam+bias-aliases@6+glossary+norm» -> (модель, после глоссария?, выровнена громкость?, подсветка).
 
     Подсветка — (способ или None, вес или None): «+bias» берёт способ и вес из настроек ([asr] bias и bias_weight;
-    при выключенной — правильные написания), «+bias-aliases@6» задаёт их сам."""
+    при выключенной — правильные написания), «+bias-aliases@6» задаёт их сам. У моделей из CONTEXTUAL «+bias» —
+    правильные написания терминов в запросе модели: ("context", None)."""
     base, *extra = name.split("+")
     bias = [m for m in map(_BIAS.fullmatch, extra) if m]
     plain = [x for x in extra if not _BIAS.fullmatch(x)]
     if base not in BASES or any(x not in ("glossary", "norm") for x in plain) or len(set(plain)) != len(plain) \
             or len(bias) > 1:
         raise BenchError(f"неизвестная система {name!r}. Модели: {', '.join(BASES)}; к ним можно добавить +glossary, "
-                         "+norm и +bias (к GigaAM: подсветка терминов; +bias-canonical|aliases|both@вес)")
-    if bias and base not in BIASABLE:
-        raise BenchError(f"{name}: подсветка терминов есть только у {', '.join(BIASABLE)}")
+                         "+norm и +bias (к GigaAM: подсветка терминов, +bias-canonical|aliases|both@вес; к Qwen3-ASR: "
+                         "термины в запросе модели)")
+    if bias and base not in BIASABLE + CONTEXTUAL:
+        raise BenchError(f"{name}: подсказки терминами есть только у {', '.join(BIASABLE + CONTEXTUAL)}")
     spec = (bias[0].group(1), float(bias[0].group(2)) if bias[0].group(2) else None) if bias else None
+    if spec is not None and base in CONTEXTUAL:
+        if spec != (None, None) and spec != ("canonical", None):
+            raise BenchError(f"{name}: у {base} подсказка — термины в запросе модели: только «+bias», без способа и веса")
+        spec = ("context", None)
     return base, "glossary" in plain, "norm" in plain, spec
 
 
@@ -91,6 +100,10 @@ def bias_setup(cfg: Config, glossary: Glossary, spec: tuple | None) -> dict | No
     """Подсветка системы: {"mode", "weight", "phrases": [...]} или None."""
     if spec is None:
         return None
+    if spec[0] == "context":
+        skip = {x.casefold() for x in glossary.exceptions}
+        terms = [t.canonical for t in glossary.terms if t.canonical.casefold() not in skip]
+        return {"mode": "context", "weight": 0.0, "phrases": list(dict.fromkeys(terms))}
     from .asr import bias as biasing
 
     mode = spec[0] or (cfg.asr.bias if cfg.asr.bias != "off" else "canonical")
@@ -290,7 +303,8 @@ def run(cfg: Config, plan: list[dict], glossary: Glossary, systems: list[str], o
     errors: dict[str, str] = {}
     for (backend, normalize, bias_label), users in runs.items():
         bias = biases.get(bias_label)
-        label = backend + ("" if normalize == "off" else f" ({normalize})") + (f" +подсветка {bias_label}" if bias else "")
+        label = backend + ("" if normalize == "off" else f" ({normalize})") + (
+            "" if not bias else " +термины в запросе" if bias["mode"] == "context" else f" +подсветка {bias_label}")
         extra = [] if bias is None else [bias["mode"], bias["weight"], bias["phrases"], _bias_version()]
         saved = cache / (f"{backend}_{normalize}{'_' + bias_label if bias else ''}_"
                          f"{stages.digest(backend, normalize, jobs, stamp, _revision(backend), *extra)}.json")
@@ -346,7 +360,7 @@ def _bias_version() -> int:
 
 
 def _bias_label(bias: dict) -> str:
-    return f"{bias['mode']}@{bias['weight']:g}"
+    return "context" if bias["mode"] == "context" else f"{bias['mode']}@{bias['weight']:g}"
 
 
 def _run_key(p: tuple, mode: str, bias: dict | None) -> tuple[str, str, str]:
@@ -391,6 +405,17 @@ def pool_terms(counts: dict[str, Counter]) -> Counter:
         if len(ranked) > 1 and ranked[1]:
             out[term] = ranked[1]
     return out
+
+
+def own_words(mine: list[str], others: list[list[str]]) -> int:
+    """Сколько слов системы не стоят ни против одного слова других моделей: на этом месте все остальные молчат.
+    Это и слова, которые другие пропустили, и выдумки на шуме: у модели, которая сочиняет, их заметно больше."""
+    if not mine or not others:
+        return 0
+    paired: set[int] = set()
+    for other in others:
+        paired |= {i for i, j in align_long(mine, other) if i is not None and j is not None}
+    return len(mine) - len(paired)
 
 
 def duel(texts: dict[str, list[str]], a: str, b: str, judges: list[str]) -> float | None:
@@ -456,6 +481,13 @@ def score(cfg: Config, glossary: Glossary, systems: list[str], parsed: dict, win
                consensus.evaluate({s: [x for x in ws if x not in term_words] for s, ws in w.items()},
                                   {s: lead[family[s]] for s in w}) for i, w in enumerate(norm_words)]
     pools = [pool_terms(_by_family(after[i], live, family, lead)) for i in range(n)]
+    own: dict[str, list[int]] = {}                              # слова, которых на этом месте нет у других моделей
+    for w in norm_words:
+        leads = {family[s]: lead[family[s]] for s in w}
+        for s, mine in w.items():
+            mark = own.setdefault(s, [0, 0])
+            mark[0] += own_words(mine, [w[x] for f, x in leads.items() if f != family[s] and x in w])
+            mark[1] += len(mine)
     results = {}
     for s in systems:
         rec: dict = {"system": s, "model": family[s]}
@@ -473,6 +505,8 @@ def score(cfg: Config, glossary: Glossary, systems: list[str], parsed: dict, win
         if data.get("bias"):
             rec["bias"] = data["bias"]
         rec["words"] = round(sum(len(w.get(s, [])) for w in norm_words) / n)
+        mark = own.get(s, [0, 0])
+        rec["own_words"] = {"count": mark[0], "share": round(mark[0] / mark[1], 4) if mark[1] else None}
         rec["terms"] = term_stats(s, before, after, pools, applied[s], live, family)
         minutes = sum(w["to"] - w["from"] for w in windows) / 60
         rec["run"] = {"recognize_s": data["recognize_s"], "load_s": data["load_s"], "sound_s": data["sound_s"],
@@ -650,7 +684,7 @@ def samples(windows: list[dict], plain: dict, base: str, others: list[str], tabl
 def write_samples(out_dir: Path, windows: list[dict], plain: dict, lead: dict, table: dict) -> dict:
     """samples.md: где модель приложения одна против двух других и где один против двух кандидат."""
     cur, third = lead.get("gigaam"), lead.get("parakeet") or lead.get("whisper")
-    new = lead.get("gigaam_v4") or lead.get("qwen3_asr")
+    new = lead.get("gigaam_v4") or lead.get("gigaam_multilingual") or lead.get("qwen3_asr")
     if not (cur and new and third):
         return {}
     mine = samples(windows, plain, cur, [new, third], table)
@@ -685,14 +719,16 @@ def _write_csv(out_dir: Path, summary: dict) -> None:
         w.writerow(["system", "model", "error_mean", "error_std", "error_min", "error_max",
                     *[f"window_{i + 1}" for i in range(n)], "outside_glossary_mean",
                     *[f"outside_window_{i + 1}" for i in range(n)], "words", *[f"terms_{t}" for t in terms],
-                    *[f"terms_recall_window_{i + 1}" for i in range(n)], *runs, "bias", "error"])
+                    *[f"terms_recall_window_{i + 1}" for i in range(n)], "own_words", "own_words_share", *runs, "bias",
+                    "error"])
         for rec in summary["systems"].values():
             est, t, r = rec.get("estimate") or {}, rec.get("terms") or {}, rec.get("run") or {}
             b = rec.get("bias")
             cells = [*[est.get(k) for k in ("mean", "std", "min", "max")], *rec.get("windows", [None] * n),
                      (rec.get("estimate_outside") or {}).get("mean"), *rec.get("windows_outside", [None] * n),
                      rec.get("words"), *[t.get(k) for k in terms], *t.get("recall_windows", [None] * n),
-                     *[r.get(k) for k in runs], f"{b['mode']}@{b['weight']:g}:{b['phrases']}" if b else None,
+                     *[(rec.get("own_words") or {}).get(k) for k in ("count", "share")], *[r.get(k) for k in runs],
+                     f"{b['mode']}@{b['weight']:g}:{b['phrases']}" if b else None,
                      rec.get("error")]
             w.writerow([rec["system"], rec["model"], *["" if c is None else c for c in cells]])
     with open(out_dir / "bench_distances.csv", "w", newline="", encoding="utf-8") as f:
@@ -725,22 +761,24 @@ def report(summary: dict) -> str:
     live = {k: r for k, r in summary["systems"].items() if "error" not in r}
     if live:
         rows = [("система", "термины до глоссария", "после", "латиницей сразу", "замен", "не подтверждено", "лишних",
-                 "ошибка вне глоссария", "с на 10 мин", "скорость", "пик памяти")]
+                 "своих слов", "ошибка вне глоссария", "с на 10 мин", "скорость", "пик памяти")]
         for name, r in live.items():
             t, run_ = r["terms"], r["run"]
             rows.append((name, f"{t['found_before']}/{t['pool']} ({_pct(t['recall_before'], 0)})",
                          f"{t['found_after']}/{t['pool']} ({_pct(t['recall_after'], 0)})",
                          f"{t['latin_written']}/{t['latin_total']} ({_pct(t['latin_share'], 0)})",
                          str(t["fixes"]), str(t["unconfirmed"]), "—" if t["extra"] is None else str(t["extra"]),
-                         _pct(r["estimate_outside"]["mean"]), str(run_["s_per_10min"]),
+                         _pct((r.get("own_words") or {}).get("share")), _pct(r["estimate_outside"]["mean"]), str(run_["s_per_10min"]),
                          "—" if run_["speed_x"] is None else f"{run_['speed_x']}x",
                          "—" if run_["peak_gb"] is None else f"{run_['peak_gb']} ГБ"))
         out += ["", _grid(rows), "термины — от общего счёта: сколько раз термин слышат хотя бы две разные модели; "
-                "лишних — сколько раз система пишет термин сверх любой другой модели"]
+                "лишних — сколько раз система пишет термин сверх любой другой модели; своих слов — доля слов, которых на "
+                "этом месте нет ни у одной другой модели (пропущенное другими и выдуманное на шуме)"]
         biased = {k: r["bias"] for k, r in live.items() if r.get("bias")}
         if biased:
-            out.append("подсветка: " + "; ".join(
-                f"{k} — {b['mode']}, вес {b['weight']:g}, записей {b['phrases']}"
+            out.append("подсказки: " + "; ".join(
+                f"{k} — термины в запросе модели, {b['phrases']} шт." if b["mode"] == "context" else
+                f"{k} — подсветка {b['mode']}, вес {b['weight']:g}, записей {b['phrases']}"
                 + (f", термин пробовали {b['stats']['tried']} раз, дописан {b['stats']['finished']}, взят {b['stats']['taken']}"
                    if b.get("stats") else "") for k, b in biased.items()))
         cut_off = {k: r["run"]["truncated"] for k, r in live.items() if r["run"]["truncated"]}
@@ -767,7 +805,7 @@ def report(summary: dict) -> str:
                     f"{c['extra'][0]} против {c['extra'][1]}",
                 f"  правило: окна (не меньше {BIAS_SHARE * c['of']:.0f}) — {ok[c['checks']['windows']]}, ошибка вне "
                 f"глоссария не выше — {ok[c['checks']['outside']]} -> "
-                + ("выполнено; включать ли, решаете вы" if c["rule_met"] else "не выполнено: подсветку не включать")]
+                + ("выполнено; включать ли, решаете вы" if c["rule_met"] else "не выполнено: подсказку не включать")]
     rows = [("пара систем", "расхождение", *[str(i + 1) for i in range(n)])]
     for pair, rec in summary["distances"].items():
         rows.append((pair.replace("|", " ↔ "), _pct(rec["mean"]), *[_pct(v) for v in rec["windows"]]))

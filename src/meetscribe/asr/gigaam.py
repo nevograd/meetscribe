@@ -194,3 +194,21 @@ class GigaAMv4(GigaAM):
         if folder is None:
             raise RuntimeError(f"модель {self.name} не скачана — команда: meetscribe trial download gigaam_v4_{self.decoder}")
         return onnx_asr.load_model(f"gigaam-v4-{'e2e-' if self.e2e else ''}{self.decoder}", folder, providers=PROVIDERS)
+
+
+class GigaAMMultilingual(GigaAM):
+    """GigaAM Multilingual CTC: символьная модель на десятки языков — латиницу пишет сама, пунктуации и заглавных
+    букв нет. Файлы — из папки, скачанной по команде владельца (trial.py)."""
+
+    name = "gigaam_multilingual_ctc"
+    model_id = "istupakov/gigaam-multilingual-ctc-onnx"
+
+    def _load_asr(self):
+        import onnx_asr  # type: ignore
+
+        from ..trial import snapshot
+
+        folder = snapshot(self.name)
+        if folder is None:
+            raise RuntimeError(f"модель {self.name} не скачана — команда: meetscribe trial download {self.name}")
+        return onnx_asr.load_model("gigaam-multilingual-ctc", folder, providers=PROVIDERS)

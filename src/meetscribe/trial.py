@@ -49,6 +49,10 @@ CANDIDATES: tuple[Candidate, ...] = (
         ("config.json", "generation_config.json", "chat_template.json", "merges.txt", "vocab.json",
          "tokenizer_config.json", "preprocessor_config.json", "model.safetensors"),
         1881, "Apache 2.0", "MLX; возможный второй распознаватель"),
+    Candidate(
+        "gigaam_multilingual_ctc", "GigaAM Multilingual CTC", "istupakov/gigaam-multilingual-ctc-onnx",
+        "4c720637e4ea0ac45869423c1e361bff34bda6b7", ("config.json", "multilingual_ctc.onnx", "multilingual_vocab.txt"),
+        886, "MIT", "символьная модель на десятки языков: английские слова пишет латиницей сама; без пунктуации"),
 )
 
 

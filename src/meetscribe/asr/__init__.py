@@ -20,6 +20,9 @@ def get_backend(cfg: AsrCfg) -> AsrBackend:
     if name in ("gigaam_v4_rnnt", "gigaam_v4_ctc", "gigaam_v4_rnnt_raw", "gigaam_v4_ctc_raw"):
         from .gigaam import GigaAMv4
         return GigaAMv4(cfg, "ctc" if "_ctc" in name else "rnnt", e2e=not name.endswith("_raw"))
+    if name == "gigaam_multilingual_ctc":
+        from .gigaam import GigaAMMultilingual
+        return GigaAMMultilingual(cfg)
     if name == "qwen3_asr_0.6b":
         from .qwen3 import Qwen3Asr
         return Qwen3Asr(cfg)
