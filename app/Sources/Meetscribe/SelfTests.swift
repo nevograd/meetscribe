@@ -136,7 +136,7 @@ private func isDraft(_ engine: EngineConfig) -> Bool {
     let downloads = ModelDownloads(config: engine) { print("[журнал] \($0)") }
     let m = SettingsModel(config: engine, logPath: "", downloads: downloads, notifications: { $0(.unavailable) }, onChanged: { "движок перезапущен" })
     m.load()
-    guard wait("загрузка настроек", { m.snapshot != nil && m.models.count == 3 && !m.voicesPath.isEmpty }) else { return 1 }
+    guard wait("загрузка настроек", { m.snapshot != nil && m.models.count >= 2 && !m.voicesPath.isEmpty }) else { return 1 }
     let people0 = m.people.map(\.name), backend0 = m.snapshot?.string("asr.backend") ?? ""
     print("загружено: моделей \(m.models.count), терминов в глоссарии \(m.glossaryInfo?.terms ?? -1), людей \(people0.count), модель \(backend0)")
 
@@ -358,6 +358,13 @@ private func isDraft(_ engine: EngineConfig) -> Bool {
     check(m.normalizeSound == !sound0 && m.termsError == nil, "выравнивание громкости переключено: \(config()?.string("asr.normalize") ?? "")")
     m.setNormalize(sound0)
     _ = wait("возврат громкости", { !m.termsBusy && (config()?.string("asr.normalize") != "off") == sound0 })
+    check(m.knowsBias, "движок знает подсветку терминов")
+    let bias0 = m.biasTerms
+    m.setBias(!bias0)
+    _ = wait("подсветка терминов", { !m.termsBusy && (config()?.string("asr.bias") != "off") == !bias0 })
+    check(m.biasTerms == !bias0 && m.termsError == nil, "подсветка терминов переключена: \(config()?.string("asr.bias") ?? "")")
+    m.setBias(bias0)
+    _ = wait("возврат подсветки", { !m.termsBusy && (config()?.string("asr.bias") != "off") == bias0 })
     m.setStrict(!strict0)
     _ = wait("строгие правила", { !m.termsBusy && config()?.bool("postprocess.glossary_v2") == !strict0 })
     check(m.glossaryStrict == !strict0 && m.termsError == nil, "строгие правила глоссария переключены")

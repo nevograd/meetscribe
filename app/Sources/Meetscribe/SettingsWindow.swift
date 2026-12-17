@@ -77,6 +77,7 @@ final class SettingsModel: ObservableObject {
     @Published var termsBusy = false
     // Качество: громкость перед распознаванием, строгие правила глоссария, итоги с проверкой цитат
     @Published var normalizeSound = false
+    @Published var biasTerms = false
     @Published var glossaryStrict = false
     @Published var summaryChecked = false
     @Published var summaryContinuity = false
@@ -422,6 +423,7 @@ final class SettingsModel: ObservableObject {
     // MARK: качество стенограммы и итогов
 
     static let normalizeKey = "asr.normalize"
+    static let biasKey = "asr.bias"
     static let strictKey = "postprocess.glossary_v2"
     static let summaryModeKey = "summary.mode"
     static let continuityKey = "summary.continuity"
@@ -437,6 +439,17 @@ final class SettingsModel: ObservableObject {
         setTerms(Self.normalizeKey, on ? "true" : "false",
                  note: (on ? "Громкость будет выравниваться в копии звука для распознавания. "
                            : "Распознавание пойдёт по звуку как есть. ") + Self.nextRunNote)
+    }
+
+    /// Движок старой сборки подсветки терминов не знает — тогда выключатель не показываем.
+    var knowsBias: Bool { snapshot?.has(Self.biasKey) == true }
+
+    func setBias(_ on: Bool) {
+        guard biasTerms != on else { return }
+        biasTerms = on
+        setTerms(Self.biasKey, on ? "true" : "false",
+                 note: (on ? "GigaAM будет подсвечивать термины глоссария при распознавании. "
+                           : "Распознавание пойдёт без подсветки терминов. ") + Self.nextRunNote)
     }
 
     func setStrict(_ on: Bool) {
@@ -739,6 +752,7 @@ final class SettingsModel: ObservableObject {
         glossaryEnabled = snap.bool("postprocess.glossary_enabled")
         llmEnabled = snap.bool("postprocess.llm.enabled")
         normalizeSound = snap.has(Self.normalizeKey) && snap.string(Self.normalizeKey) != "off"
+        biasTerms = snap.has(Self.biasKey) && snap.string(Self.biasKey) != "off"
         glossaryStrict = snap.bool(Self.strictKey)
         summaryChecked = snap.string(Self.summaryModeKey) == "v2"
         summaryContinuity = snap.bool(Self.continuityKey)
@@ -1206,6 +1220,13 @@ struct SoundSection: View {
                 .disabled(model.termsBusy)
             Text("Тихие участки поднимаются к громким, гул срезается — только в копии звука для распознавания. Записи и mp3 не меняются, голоса сверяются по обычному звуку. Помогает ли это на ваших встречах, покажет бенчмарк; пока он не подтвердил пользу, лучше оставить выключенным.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if model.knowsBias {
+                Toggle("Подсвечивать термины глоссария при распознавании",
+                       isOn: Binding(get: { model.biasTerms }, set: { model.setBias($0) }))
+                    .disabled(model.termsBusy)
+                Text("Только для GigaAM. Модель охотнее пишет термин из глоссария, если он похож на услышанное; термин берётся, только если дописан целиком и почти так же вероятен, как обычное слово. Если подсветка не включится, встреча распознаётся как обычно. На ваших встречах бенчмарк пользы не показал — лучше оставить выключенным.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         } header: {
             Text("Звук")
         }
