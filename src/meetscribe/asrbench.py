@@ -57,6 +57,9 @@ BASES = {
     "whisper": ("whisper_mlx", "whisper"),
 }
 DEFAULT_SYSTEMS = ("gigaam", "gigaam+glossary", "gigaam+norm", "parakeet", "whisper")
+BIASABLE = ("gigaam", "gigaam_v4_rnnt", "gigaam_v4_rnnt_raw")      # подсветка терминов — только у декодеров RNN-T
+BIAS_SHARE = 6 / 8                      # правило для подсветки: полнота терминов выше хотя бы в 6 окнах из 8
+_BIAS = re.compile(r"bias(?:-(canonical|aliases|both))?(?:@(\d+(?:\.\d+)?))?")
 CURRENT = "gigaam"                      # модель приложения: с ней сравнивают кандидатов
 WIN_SHARE = 5 / 8                       # правило решения: кандидат лучше хотя бы в 5 окнах из 8
 MAX_PEAK_GB = 6.0                       # потолок памяти для любой модели конвейера
@@ -66,12 +69,33 @@ RELATED = ("  • v3 и v4 одной линии моделей учились �
            "  • «сырой» вывод пишет числа словами, а e2e — цифрами: часть расхождения с ним — отсюда.")
 
 
-def parse_system(name: str) -> tuple[str, bool, bool]:
-    """«gigaam+glossary+norm» -> (модель, после глоссария?, выровнена громкость?)."""
+def parse_system(name: str) -> tuple[str, bool, bool, tuple | None]:
+    """«gigaam+bias-aliases@6+glossary+norm» -> (модель, после глоссария?, выровнена громкость?, подсветка).
+
+    Подсветка — (способ или None, вес или None): «+bias» берёт способ и вес из настроек ([asr] bias и bias_weight;
+    при выключенной — правильные написания), «+bias-aliases@6» задаёт их сам."""
     base, *extra = name.split("+")
-    if base not in BASES or any(x not in ("glossary", "norm") for x in extra) or len(set(extra)) != len(extra):
-        raise BenchError(f"неизвестная система {name!r}. Модели: {', '.join(BASES)}; к ним можно добавить +glossary и +norm")
-    return base, "glossary" in extra, "norm" in extra
+    bias = [m for m in map(_BIAS.fullmatch, extra) if m]
+    plain = [x for x in extra if not _BIAS.fullmatch(x)]
+    if base not in BASES or any(x not in ("glossary", "norm") for x in plain) or len(set(plain)) != len(plain) \
+            or len(bias) > 1:
+        raise BenchError(f"неизвестная система {name!r}. Модели: {', '.join(BASES)}; к ним можно добавить +glossary, "
+                         "+norm и +bias (к GigaAM: подсветка терминов; +bias-canonical|aliases|both@вес)")
+    if bias and base not in BIASABLE:
+        raise BenchError(f"{name}: подсветка терминов есть только у {', '.join(BIASABLE)}")
+    spec = (bias[0].group(1), float(bias[0].group(2)) if bias[0].group(2) else None) if bias else None
+    return base, "glossary" in plain, "norm" in plain, spec
+
+
+def bias_setup(cfg: Config, glossary: Glossary, spec: tuple | None) -> dict | None:
+    """Подсветка системы: {"mode", "weight", "phrases": [...]} или None."""
+    if spec is None:
+        return None
+    from .asr import bias as biasing
+
+    mode = spec[0] or (cfg.asr.bias if cfg.asr.bias != "off" else "canonical")
+    weight = spec[1] if spec[1] is not None else cfg.asr.bias_weight
+    return {"mode": mode, "weight": weight, "phrases": biasing.phrases(glossary, mode)}
 
 
 # ---- что распознавать -----------------------------------------------------------------------------------
@@ -118,15 +142,21 @@ def even_plan(audio_path: Path, count: int, length_s: float) -> list[dict]:
 # ---- распознавание одной моделью --------------------------------------------------------------------------
 
 def recognize(cfg: Config, backend: str, normalize: str, jobs: list[dict], segments: dict | None = None,
-              asr=None, log: Callable[[str], None] = print) -> dict:
+              asr=None, log: Callable[[str], None] = print, bias: dict | None = None) -> dict:
     """Распознаёт окна одной моделью. jobs — [{"files": [...], "a": с, "b": с}]; segments — готовые куски речи
-    {"<окно>:<дорожка>": [[начало, конец], …]} для моделей, у которых своей нарезки нет."""
+    {"<окно>:<дорожка>": [[начало, конец], …]} для моделей, у которых своей нарезки нет; bias — подсветка терминов
+    (bias_setup)."""
     t0 = time.monotonic()
     if asr is None:
         from .asr import get_backend
         asr = get_backend(replace(cfg.asr, backend=backend))
     if hasattr(asr, "load"):
         asr.load()
+    bias_info = None
+    if bias is not None:
+        if not hasattr(asr, "set_bias"):
+            raise BenchError(f"{backend}: подсветка терминов не поддерживается")
+        bias_info = {"mode": bias["mode"], **asr.set_bias(bias["phrases"], bias["weight"])}
     load_s = time.monotonic() - t0
     work = Path(tempfile.mkdtemp(prefix="meetscribe-bench-"))
     out, spent, sound = [], 0.0, 0.0
@@ -152,8 +182,10 @@ def recognize(cfg: Config, backend: str, normalize: str, jobs: list[dict], segme
                          "track": u.track} for u in utts])
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    if bias_info is not None and hasattr(asr, "bias_stats"):
+        bias_info["stats"] = asr.bias_stats()
     return {"backend": backend, "model": getattr(asr, "model_id", backend), "normalize": normalize, "windows": out,
-            "load_s": round(load_s, 1), "recognize_s": round(spent, 1), "sound_s": round(sound, 1),
+            "bias": bias_info, "load_s": round(load_s, 1), "recognize_s": round(spent, 1), "sound_s": round(sound, 1),
             "truncated": getattr(asr, "truncated", 0), "peak_gb": resources.gb(resources.peak_bytes())}
 
 
@@ -192,7 +224,7 @@ def work_file(cfg: Config, path: Path) -> None:
         result = cut_speech(cfg, job["normalize"], job["jobs"])
     else:
         result = recognize(cfg, job["backend"], job["normalize"], job["jobs"], job.get("segments"),
-                           log=lambda m: print(m, file=sys.stderr, flush=True))
+                           log=lambda m: print(m, file=sys.stderr, flush=True), bias=job.get("bias"))
     write_json_atomic(Path(job["out"]), result)
 
 
@@ -244,29 +276,37 @@ def run(cfg: Config, plan: list[dict], glossary: Glossary, systems: list[str], o
     cache = out_dir / "cache"
     cache.mkdir(parents=True, exist_ok=True)
     mode = norm_mode(cfg)
-    runs: dict[tuple[str, str], list[str]] = {}
-    for s, (base, _, norm) in parsed.items():
-        runs.setdefault((BASES[base][0], mode if norm else "off"), []).append(s)
+    runs: dict[tuple[str, str, str], list[str]] = {}
+    biases: dict[str, dict] = {}
+    for s, p in parsed.items():
+        b = bias_setup(cfg, glossary, p[3])
+        if b is not None:
+            biases[_bias_label(b)] = b
+        runs.setdefault(_run_key(p, mode, b), []).append(s)
     gate = stages.Gate(cfg.queue, cfg.recordings_dir, log=log)
     stamp = [[f, os.stat(f).st_size, int(os.stat(f).st_mtime)] for f in sorted({f for j in jobs for f in j["files"]})]
     cut: dict[str, dict] = {}
-    done: dict[tuple[str, str], dict] = {}
+    done: dict[tuple[str, str, str], dict] = {}
     errors: dict[str, str] = {}
-    for (backend, normalize), users in runs.items():
-        label = backend + ("" if normalize == "off" else f" ({normalize})")
-        saved = cache / f"{backend}_{normalize}_{stages.digest(backend, normalize, jobs, stamp, _revision(backend))}.json"
+    for (backend, normalize, bias_label), users in runs.items():
+        bias = biases.get(bias_label)
+        label = backend + ("" if normalize == "off" else f" ({normalize})") + (f" +подсветка {bias_label}" if bias else "")
+        extra = [] if bias is None else [bias["mode"], bias["weight"], bias["phrases"], _bias_version()]
+        saved = cache / (f"{backend}_{normalize}{'_' + bias_label if bias else ''}_"
+                         f"{stages.digest(backend, normalize, jobs, stamp, _revision(backend), *extra)}.json")
         data = None if fresh else read_json(saved, None)
         if data is not None:
             log(f"{label}: готовый результат из прошлого прогона")
-            done[(backend, normalize)] = data
+            done[(backend, normalize, bias_label)] = data
             continue
         try:
             segments = None
             if backend_for is not None:
-                data = recognize(cfg, backend, normalize, jobs, asr=backend_for(replace(cfg.asr, backend=backend)), log=log)
+                data = recognize(cfg, backend, normalize, jobs, asr=backend_for(replace(cfg.asr, backend=backend)), log=log,
+                                 bias=bias)
             elif not cfg.queue.isolate and not trial.is_candidate(backend):
                 gate.wait(f"бенчмарк, {label}", stages.need_gb("asr:" + _need(backend)))
-                data = recognize(cfg, backend, normalize, jobs, log=log)
+                data = recognize(cfg, backend, normalize, jobs, log=log, bias=bias)
             else:
                 free = gate.wait(f"бенчмарк, {label}", stages.need_gb("asr:" + _need(backend)))["free_before_gb"]
                 if trial.is_candidate(backend):
@@ -279,9 +319,9 @@ def run(cfg: Config, plan: list[dict], glossary: Glossary, systems: list[str], o
                     segments = cut[normalize]
                 log(f"{label}: запускаю отдельным процессом, свободно памяти {free} ГБ")
                 data = _child({"kind": "asr", "backend": backend, "normalize": normalize, "jobs": jobs,
-                               "segments": segments}, cache / "work")
+                               "segments": segments, "bias": bias}, cache / "work")
                 data.update(free_before_gb=free, free_after_gb=resources.gb(resources.free_bytes()))
-            done[(backend, normalize)] = data
+            done[(backend, normalize, bias_label)] = data
             write_json_atomic(saved, data)
             log(f"{label}: распознавание {data['recognize_s']} с, загрузка {data['load_s']} с, пик {data['peak_gb']} ГБ")
         except Exception as e:  # noqa: BLE001 — одна модель не должна срывать сравнение остальных
@@ -290,11 +330,28 @@ def run(cfg: Config, plan: list[dict], glossary: Glossary, systems: list[str], o
             log(f"{label}: не получилось — {errors[users[0]]}")
         resources.release()
     shutil.rmtree(cache / "work", ignore_errors=True)
-    summary = score(cfg, glossary, systems, parsed, windows, done, mode, errors, out_dir, log)
+    keys = {s: _run_key(p, mode, bias_setup(cfg, glossary, p[3])) for s, p in parsed.items()}
+    summary = score(cfg, glossary, systems, parsed, windows, {s: done.get(k) for s, k in keys.items()}, mode, errors,
+                    out_dir, log)
     summary["recordings"] = [str(rec["audio"]) for rec in plan]
     write_json_atomic(out_dir / "bench_consensus.json", summary)
     _write_csv(out_dir, summary)
     return summary
+
+
+def _bias_version() -> int:
+    from .asr.bias import VERSION
+
+    return VERSION
+
+
+def _bias_label(bias: dict) -> str:
+    return f"{bias['mode']}@{bias['weight']:g}"
+
+
+def _run_key(p: tuple, mode: str, bias: dict | None) -> tuple[str, str, str]:
+    """Один прогон модели на все системы, которые отличаются только правкой по глоссарию."""
+    return BASES[p[0]][0], mode if p[2] else "off", "" if bias is None else _bias_label(bias)
 
 
 def _need(backend: str) -> str:
@@ -356,8 +413,8 @@ def score(cfg: Config, glossary: Glossary, systems: list[str], parsed: dict, win
                                           llm=replace(cfg.postprocess.llm, enabled=False)))
     plain: dict[str, list[list[dict]]] = {}
     for s in systems:
-        base, glossed, norm = parsed[s]
-        data = done.get((BASES[base][0], mode if norm else "off"))
+        glossed = parsed[s][1]
+        data = done.get(s)
         if s in errors or data is None:
             errors.setdefault(s, "нет текста модели")
             continue
@@ -385,7 +442,19 @@ def score(cfg: Config, glossary: Glossary, systems: list[str], parsed: dict, win
     lead: dict[str, str] = {}                                   # семейство -> его главная система (без добавок, если есть)
     for s in sorted(live, key=lambda s: ("+" in s, s.endswith("_raw"), systems.index(s))):
         lead.setdefault(family[s], s)
-    per_window = [consensus.evaluate(w, {s: lead[family[s]] for s in w}) for w in norm_words]
+    # окно, где ни одна система ничего не распознала (тишина или окно за концом записи), в оценку не идёт:
+    # иначе ноль ошибки у всех тянет средние вниз
+    empty = [i for i, w in enumerate(norm_words) if not any(w.values())]
+    for i in empty:
+        log(f"окно {i + 1}: ни одна система ничего не распознала (тишина или окно за концом записи) — в оценку не идёт")
+    nothing = {"distance": {}, "error": {}, "base": []}
+    per_window = [nothing if i in empty else consensus.evaluate(w, {s: lead[family[s]] for s in w})
+                  for i, w in enumerate(norm_words)]
+    # та же оценка без слов терминов: не испортила ли подсветка (или правка) остальной текст
+    term_words = {w for t in glossary.terms for w in consensus.normalize(t.canonical)}
+    outside = [nothing if i in empty else
+               consensus.evaluate({s: [x for x in ws if x not in term_words] for s, ws in w.items()},
+                                  {s: lead[family[s]] for s in w}) for i, w in enumerate(norm_words)]
     pools = [pool_terms(_by_family(after[i], live, family, lead)) for i in range(n)]
     results = {}
     for s in systems:
@@ -394,11 +463,15 @@ def score(cfg: Config, glossary: Glossary, systems: list[str], parsed: dict, win
         if s in errors:
             rec["error"] = errors[s]
             continue
-        base, _, norm = parsed[s]
-        data = done[(BASES[base][0], mode if norm else "off")]
+        data = done[s]
         values = [w["error"].get(s) for w in per_window]
         rec["windows"] = [None if v is None else round(v, 4) for v in values]
         rec["estimate"] = _round(consensus.spread(values))
+        values = [w["error"].get(s) for w in outside]
+        rec["windows_outside"] = [None if v is None else round(v, 4) for v in values]
+        rec["estimate_outside"] = _round(consensus.spread(values))
+        if data.get("bias"):
+            rec["bias"] = data["bias"]
         rec["words"] = round(sum(len(w.get(s, [])) for w in norm_words) / n)
         rec["terms"] = term_stats(s, before, after, pools, applied[s], live, family)
         minutes = sum(w["to"] - w["from"] for w in windows) / 60
@@ -411,12 +484,13 @@ def score(cfg: Config, glossary: Glossary, systems: list[str], parsed: dict, win
         for pair, value in w["distance"].items():
             pairs.setdefault(pair, [None] * n)[i] = value
     models = sorted({family[s] for s in live})
-    summary = {"mode": "consensus", "out": str(out_dir), "windows": windows,
+    summary = {"mode": "consensus", "out": str(out_dir), "windows": windows, "empty_windows": [i + 1 for i in empty],
                "glossary": {"source": glossary.source, **glossary.stats()},
                "normalize": mode if any(p[2] for p in parsed.values()) else None,
                "models": models, "enough_models": len(models) >= 3, "systems": results,
                "distances": {pair: {"windows": vals, **_round(consensus.spread(vals))} for pair, vals in sorted(pairs.items())},
                "against": compare_candidates(systems, errors, parsed, family, lead, norm_words, windows, results),
+               "bias": compare_bias(systems, errors, parsed, windows, results),
                "limits": list(consensus.LIMITS) + (list(RELATED) if {"gigaam", "gigaam_v4"} <= set(models) else [])}
     summary["samples"] = write_samples(out_dir, windows, plain, lead, table)
     unconfirmed = [{"system": s, **f} for s in live for f in results[s]["terms"].pop("unconfirmed_list")]
@@ -447,7 +521,16 @@ def term_stats(s: str, before: list, after: list, pools: list[Counter], fixes: l
     latin_after = sum(k for c in after for t, k in c[s].items() if is_latin(t))
     others = [o for o in live if family[o] != family[s]]
     lonely = [f for f in fixes if others and not any(after[f["window"]][o].get(f["term"]) for o in others)]
+    per_window = []
+    for i, pool in enumerate(pools):
+        size = sum(pool.values())
+        found = sum(min(after[i][s].get(t, 0), k) for t, k in pool.items())
+        per_window.append(round(found / size, 4) if size else None)
+    # лишние термины: сколько раз система пишет термин сверх того, сколько его слышит любая другая модель
+    extra = sum(max(0, k - max((after[i][o].get(t, 0) for o in others), default=k))
+                for i in range(len(pools)) for t, k in after[i][s].items()) if others else None
     return {"pool": total, "found_before": hit["before"], "found_after": hit["after"],
+            "recall_windows": per_window, "extra": extra,
             "recall_before": round(hit["before"] / total, 4) if total else None,
             "recall_after": round(hit["after"] / total, 4) if total else None,
             "latin_written": latin_before, "latin_total": latin_after,
@@ -483,6 +566,33 @@ def compare_candidates(systems, errors, parsed, family, lead, norm_words, window
                   "memory": peak is None or peak <= MAX_PEAK_GB}
         out.append({"system": s, "current": CURRENT, "judges": judges, "third": third, "trio": trio, "gain": gains,
                     "wins": wins, "of": len(voting), "checks": checks, "rule_met": all(checks.values())})
+    return out
+
+
+def compare_bias(systems, errors, parsed, windows, results) -> list[dict]:
+    """Подсветка против той же модели без неё (обе — после правки по глоссарию, если она есть у системы с подсветкой).
+
+    Правило: полнота терминов выше хотя бы в BIAS_SHARE окон, а ошибка вне слов глоссария не выше."""
+    out = []
+    for s in systems:
+        p = parsed[s]
+        if s in errors or p[3] is None:
+            continue
+        ref = next((x for x in systems if x not in errors and parsed[x][:3] == p[:3] and parsed[x][3] is None), None)
+        if ref is None:
+            continue
+        mine, theirs = results[s], results[ref]
+        a, b = mine["terms"]["recall_windows"], theirs["terms"]["recall_windows"]
+        voting = [i for i, w in enumerate(windows) if w["decide"]]
+        wins = sum(1 for i in voting if a[i] is not None and b[i] is not None and a[i] > b[i])
+        losses = sum(1 for i in voting if a[i] is not None and b[i] is not None and a[i] < b[i])
+        e1, e0 = mine["estimate_outside"]["mean"], theirs["estimate_outside"]["mean"]
+        checks = {"windows": bool(voting) and wins >= BIAS_SHARE * len(voting),
+                  "outside": e1 is None or e0 is None or e1 <= e0}
+        out.append({"system": s, "reference": ref, "wins": wins, "losses": losses, "of": len(voting),
+                    "recall": [mine["terms"]["recall_after"], theirs["terms"]["recall_after"]],
+                    "outside": [e1, e0], "extra": [mine["terms"]["extra"], theirs["terms"]["extra"]],
+                    "checks": checks, "rule_met": all(checks.values())})
     return out
 
 
@@ -570,14 +680,20 @@ def _write_csv(out_dir: Path, summary: dict) -> None:
     with open(out_dir / "bench_consensus.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         terms = ("pool", "found_before", "found_after", "recall_before", "recall_after", "latin_written", "latin_total",
-                 "latin_share", "fixes", "unconfirmed")
+                 "latin_share", "fixes", "unconfirmed", "extra")
         runs = ("s_per_10min", "speed_x", "peak_gb", "load_s", "truncated")
         w.writerow(["system", "model", "error_mean", "error_std", "error_min", "error_max",
-                    *[f"window_{i + 1}" for i in range(n)], "words", *[f"terms_{t}" for t in terms], *runs, "error"])
+                    *[f"window_{i + 1}" for i in range(n)], "outside_glossary_mean",
+                    *[f"outside_window_{i + 1}" for i in range(n)], "words", *[f"terms_{t}" for t in terms],
+                    *[f"terms_recall_window_{i + 1}" for i in range(n)], *runs, "bias", "error"])
         for rec in summary["systems"].values():
             est, t, r = rec.get("estimate") or {}, rec.get("terms") or {}, rec.get("run") or {}
-            cells = [*[est.get(k) for k in ("mean", "std", "min", "max")], *rec.get("windows", [None] * n), rec.get("words"),
-                     *[t.get(k) for k in terms], *[r.get(k) for k in runs], rec.get("error")]
+            b = rec.get("bias")
+            cells = [*[est.get(k) for k in ("mean", "std", "min", "max")], *rec.get("windows", [None] * n),
+                     (rec.get("estimate_outside") or {}).get("mean"), *rec.get("windows_outside", [None] * n),
+                     rec.get("words"), *[t.get(k) for k in terms], *t.get("recall_windows", [None] * n),
+                     *[r.get(k) for k in runs], f"{b['mode']}@{b['weight']:g}:{b['phrases']}" if b else None,
+                     rec.get("error")]
             w.writerow([rec["system"], rec["model"], *["" if c is None else c for c in cells]])
     with open(out_dir / "bench_distances.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -590,7 +706,8 @@ def report(summary: dict) -> str:
     """Отчёт для консоли: таблицы, прямое сравнение кандидатов, ограничения. Текста встреч в нём нет."""
     wins = summary["windows"]
     n = len(wins)
-    out = [f"окон: {n} (" + ", ".join((f"запись {w['recording']}: " if len({x['recording'] for x in wins}) > 1 else "")
+    out = [f"окон: {n}" + (f", из них пустых (в оценку не идут): {', '.join(map(str, summary['empty_windows']))}"
+                           if summary.get("empty_windows") else "") + " (" + ", ".join((f"запись {w['recording']}: " if len({x['recording'] for x in wins}) > 1 else "")
                                       + f"{fmt_ts(w['from'])}–{fmt_ts(w['to'])}" for w in wins) + ")", ""]
     rows = [("система", "оценка ошибки", "разброс по окнам", *[str(i + 1) for i in range(n)], "слов")]
     for name, r in summary["systems"].items():
@@ -607,17 +724,25 @@ def report(summary: dict) -> str:
                     f"({', '.join(summary['models']) or 'ни одной'}). Ниже — только расстояния между текстами."]
     live = {k: r for k, r in summary["systems"].items() if "error" not in r}
     if live:
-        rows = [("система", "термины до глоссария", "после", "латиницей сразу", "замен", "не подтверждено",
-                 "с на 10 мин", "скорость", "пик памяти")]
+        rows = [("система", "термины до глоссария", "после", "латиницей сразу", "замен", "не подтверждено", "лишних",
+                 "ошибка вне глоссария", "с на 10 мин", "скорость", "пик памяти")]
         for name, r in live.items():
             t, run_ = r["terms"], r["run"]
             rows.append((name, f"{t['found_before']}/{t['pool']} ({_pct(t['recall_before'], 0)})",
                          f"{t['found_after']}/{t['pool']} ({_pct(t['recall_after'], 0)})",
                          f"{t['latin_written']}/{t['latin_total']} ({_pct(t['latin_share'], 0)})",
-                         str(t["fixes"]), str(t["unconfirmed"]), str(run_["s_per_10min"]),
+                         str(t["fixes"]), str(t["unconfirmed"]), "—" if t["extra"] is None else str(t["extra"]),
+                         _pct(r["estimate_outside"]["mean"]), str(run_["s_per_10min"]),
                          "—" if run_["speed_x"] is None else f"{run_['speed_x']}x",
                          "—" if run_["peak_gb"] is None else f"{run_['peak_gb']} ГБ"))
-        out += ["", _grid(rows), "термины — от общего счёта: сколько раз термин слышат хотя бы две разные модели"]
+        out += ["", _grid(rows), "термины — от общего счёта: сколько раз термин слышат хотя бы две разные модели; "
+                "лишних — сколько раз система пишет термин сверх любой другой модели"]
+        biased = {k: r["bias"] for k, r in live.items() if r.get("bias")}
+        if biased:
+            out.append("подсветка: " + "; ".join(
+                f"{k} — {b['mode']}, вес {b['weight']:g}, записей {b['phrases']}"
+                + (f", термин пробовали {b['stats']['tried']} раз, дописан {b['stats']['finished']}, взят {b['stats']['taken']}"
+                   if b.get("stats") else "") for k, b in biased.items()))
         cut_off = {k: r["run"]["truncated"] for k, r in live.items() if r["run"]["truncated"]}
         if cut_off:
             out.append("оборвано на пределе длины ответа: " + ", ".join(f"{k} — {v}" for k, v in cut_off.items()))
@@ -634,6 +759,15 @@ def report(summary: dict) -> str:
         out.append(f"  правило решения: окна — {ok[c['checks']['windows']]}, полнота терминов не хуже — "
                    f"{ok[c['checks']['terms']]}, память до {MAX_PEAK_GB:.0f} ГБ — {ok[c['checks']['memory']]} -> "
                    + ("выполнено; менять ли модель, решаете вы" if c["rule_met"] else "не выполнено, остаётся прежняя модель"))
+    for c in summary.get("bias", []):
+        ok = {True: "да", False: "нет"}
+        out += ["", f"{c['system']} против {c['reference']}: полнота терминов выше в {c['wins']} из {c['of']} окон "
+                    f"(ниже — в {c['losses']}); всего {_pct(c['recall'][0], 0)} против {_pct(c['recall'][1], 0)}; "
+                    f"ошибка вне глоссария {_pct(c['outside'][0])} против {_pct(c['outside'][1])}; лишних терминов "
+                    f"{c['extra'][0]} против {c['extra'][1]}",
+                f"  правило: окна (не меньше {BIAS_SHARE * c['of']:.0f}) — {ok[c['checks']['windows']]}, ошибка вне "
+                f"глоссария не выше — {ok[c['checks']['outside']]} -> "
+                + ("выполнено; включать ли, решаете вы" if c["rule_met"] else "не выполнено: подсветку не включать")]
     rows = [("пара систем", "расхождение", *[str(i + 1) for i in range(n)])]
     for pair, rec in summary["distances"].items():
         rows.append((pair.replace("|", " ↔ "), _pct(rec["mean"]), *[_pct(v) for v in rec["windows"]]))

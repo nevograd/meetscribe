@@ -54,11 +54,15 @@ def talk(tmp_path, monkeypatch):
 
 
 def test_system_names():
-    assert asrbench.parse_system("gigaam_v4_ctc_raw") == ("gigaam_v4_ctc_raw", False, False)
-    assert asrbench.parse_system("gigaam_v4_rnnt+glossary+norm") == ("gigaam_v4_rnnt", True, True)
-    for bad in ("gigaam+llm", "gigaam+norm+norm", "gigaam_v5"):
+    assert asrbench.parse_system("gigaam_v4_ctc_raw") == ("gigaam_v4_ctc_raw", False, False, None)
+    assert asrbench.parse_system("gigaam_v4_rnnt+glossary+norm") == ("gigaam_v4_rnnt", True, True, None)
+    assert asrbench.parse_system("gigaam+bias+glossary") == ("gigaam", True, False, (None, None))
+    assert asrbench.parse_system("gigaam+bias-aliases@6") == ("gigaam", False, False, ("aliases", 6.0))
+    for bad in ("gigaam+llm", "gigaam+norm+norm", "gigaam_v5", "gigaam+bias+bias@2", "gigaam+bias-all"):
         with pytest.raises(BenchError, match="неизвестная система"):
             asrbench.parse_system(bad)
+    with pytest.raises(BenchError, match="только у"):
+        asrbench.parse_system("parakeet+bias")
 
 
 def test_protocol_lists_recordings_and_windows(tmp_path):
@@ -223,3 +227,64 @@ def test_words_of_a_segment_are_spread_over_its_time():
     w = spread_words("раз дваа", 10.0, 19.0)
     assert [x.text for x in w] == ["раз", "дваа"] and w[0].start == 10.0 and w[1].start == 14.0 and w[1].end == 19.0
     assert spread_words("", 0, 5) == []
+
+
+class BiasedAsr(Asr):
+    """GigaAM с подсветкой: правильное написание пишет сразу, но в одном окне вставляет термин лишний раз."""
+
+    def __init__(self, backend):
+        super().__init__(backend)
+        self.bias, self.calls = None, 0
+
+    def set_bias(self, phrases, weight):
+        self.bias = (list(phrases), weight)
+        return {"phrases": len(phrases), "weight": weight}
+
+    def words(self):
+        w = super().words()
+        if self.bias and self.backend == "gigaam":
+            w[2], w[4] = "Pelican", "walnut"
+            self.calls += 1
+            if self.calls == 1:
+                w[7] = "walnut"                                    # лишний термин вместо обычного слова
+        return w
+
+
+def test_bias_is_measured_against_the_same_model_with_glossary(talk):
+    cfg, sd = talk
+    plan = [{"audio": sd, "windows": [(0, 20), (20, 40)], "decide": True}]
+    made = []
+
+    def backend_for(c):
+        made.append(BiasedAsr(c.backend))
+        return made[-1]
+
+    systems = ["gigaam", "gigaam+glossary", "gigaam+bias-canonical@4+glossary", "parakeet", "whisper"]
+    res = asrbench.run(cfg, plan, gloss.loads(GLOSSARY), systems, cfg.root / "out", log=lambda m: None,
+                       backend_for=backend_for)
+    assert [m.backend for m in made] == ["gigaam", "gigaam", "parakeet", "whisper_mlx"]   # два прогона GigaAM
+    assert made[1].bias == (["Pelican", "walnut"], 4.0)
+    biased = res["systems"]["gigaam+bias-canonical@4+glossary"]
+    assert biased["bias"] == {"mode": "canonical", "phrases": 2, "weight": 4.0}
+    assert biased["terms"]["recall_before"] == 1.0 and biased["terms"]["extra"] == 1
+    assert res["systems"]["gigaam+glossary"]["terms"]["extra"] == 0
+    c, = res["bias"]
+    assert c["reference"] == "gigaam+glossary" and (c["wins"], c["losses"], c["of"]) == (0, 0, 2)
+    assert c["outside"][0] > c["outside"][1]                       # вставка испортила обычный текст
+    assert c["checks"] == {"windows": False, "outside": False} and not c["rule_met"]
+    shown = asrbench.report(res)
+    assert "против gigaam+glossary" in shown and "подсветку не включать" in shown and "вес 4, записей 2" in shown
+    rows = list(csv.DictReader(open(cfg.root / "out" / "bench_consensus.csv", encoding="utf-8")))
+    assert rows[2]["bias"] == "canonical@4:2" and rows[2]["terms_extra"] == "1"
+
+
+def test_window_past_the_end_of_the_recording_is_left_out(talk):
+    cfg, sd = talk
+    plan = [{"audio": sd, "windows": [(0, 20), (20, 40), (70, 90)], "decide": False}]
+    said = []
+    res = asrbench.run(cfg, plan, gloss.loads(GLOSSARY), ["gigaam", "parakeet", "whisper"], cfg.root / "out",
+                       log=said.append, backend_for=lambda c: Asr(c.backend))
+    assert res["empty_windows"] == [3] and res["systems"]["gigaam"]["windows"][2] is None
+    assert res["systems"]["gigaam"]["estimate"]["n"] == 2                  # среднее — только по окнам с речью
+    assert any("окно 3: ни одна система ничего не распознала" in m for m in said)
+    assert "из них пустых (в оценку не идут): 3" in asrbench.report(res)
