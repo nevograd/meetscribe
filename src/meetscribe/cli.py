@@ -704,6 +704,8 @@ def cmd_glossary(cfg: Config, args) -> int:
         return 0
     if args.action == "apply":
         return _glossary_apply(cfg, args)
+    if args.action == "merge":
+        return _glossary_merge(cfg, args)
     # mine
     from . import bench, glossary_mine
     if args.from_fixed:
@@ -734,6 +736,43 @@ def cmd_glossary(cfg: Config, args) -> int:
     if snip:
         print("\nЗаготовка для glossary.yaml (проверьте и вставьте сами — программа глоссарий не меняет):\n" + snip, end="")
     return 0
+
+
+def _glossary_merge(cfg: Config, args) -> int:
+    """Добавить к рабочему глоссарию другой файл: новые термины с комментариями, варианты к общим, имена и
+    исключения. Противоречия не решаются за владельца: показываются списком (см. glossary.merge_file)."""
+    from . import glossary as gloss
+    if not args.session:
+        print("нужен файл: meetscribe glossary merge <файл.yaml> [--dry-run]", file=sys.stderr)
+        return 2
+    other = Path(args.session).expanduser()
+    try:
+        if other.resolve() == cfg.glossary_path.resolve():
+            print("это и есть рабочий глоссарий — сливать не с чем", file=sys.stderr)
+            return 2
+        res = gloss.merge_file(cfg.glossary_path, other, dry_run=args.dry_run)
+    except (gloss.GlossaryError, OSError) as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+        return 1 if res["blocking"] else 0
+    if res["blocking"]:
+        print(f"{res['path']} не изменён: в файлах противоречия — поправьте один из них и повторите", file=sys.stderr)
+    elif res["written"]:
+        print(f"слито в {res['path']}" + (f" (прежний файл — {res['backup']})" if res["backup"] else ""))
+    else:
+        print(f"проба: {res['path']} не изменён")
+    print(f"терминов добавлено: {len(res['terms_added'])}, вариантов к общим: {res['aliases_added']}, "
+          f"имён: {len(res['people_added'])}, исключений: {len(res['exceptions_added'])}"
+          + (f", fuzzy: false поставлен у {len(res['fuzzy_set'])}" if res["fuzzy_set"] else ""))
+    if res["conflicts"]:
+        print("противоречия (программа их не решала):")
+        for c in res["conflicts"]:
+            print(f"  - {c['text']}")
+    for w in res["warnings"]:
+        print(f"замечание: {w}", file=sys.stderr)
+    return 1 if res["blocking"] else 0
 
 
 def _glossary_review(cfg: Config) -> None:
@@ -1121,9 +1160,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", default="bakeoff")
     p.set_defaults(fn=cmd_bakeoff)
 
-    p = sub.add_parser("glossary", help="глоссарий терминов: показать, проверить, создать, найти варианты по эталону")
-    p.add_argument("action", choices=["show", "check", "init", "mine", "add", "apply"])
-    p.add_argument("session", nargs="?", help="для mine и apply: встреча (имя или путь)")
+    p = sub.add_parser("glossary", help="глоссарий терминов: показать, проверить, создать, слить с другим файлом, "
+                                        "найти варианты по эталону")
+    p.add_argument("action", choices=["show", "check", "init", "mine", "add", "apply", "merge"])
+    p.add_argument("session", nargs="?", help="для mine и apply: встреча (имя или путь); для merge: файл глоссария")
     p.add_argument("--ref", help="для mine: эталонный текст той же встречи")
     p.add_argument("--from-fixed", metavar="ПАПКА",
                    help="для mine: папка с текстами встреч, выверенными вручную (в имени файла — дата и время встречи)")
@@ -1136,7 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--alias", help="для add: как это слово распознаётся на слух")
     p.add_argument("--exception", help="для add: обычное слово, которое заменять нельзя")
     p.add_argument("--llm", action="store_true", help="для apply: ещё и проход языковой модели")
-    p.add_argument("--dry-run", action="store_true", help="для apply: только посчитать правки")
+    p.add_argument("--dry-run", action="store_true", help="для apply и merge: только посчитать, ничего не записывать")
     p.add_argument("--force", action="store_true", help="для init: заменить существующий файл (прежний — в .bak)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_glossary)

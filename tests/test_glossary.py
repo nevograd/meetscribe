@@ -146,6 +146,104 @@ def test_glossary_commands(cfg, tmp_path, capsys):
     assert main(c + ["glossary", "check"]) == 1 and "дважды" in capsys.readouterr().err
 
 
+WORK = """\
+# мой глоссарий
+terms:
+  - canonical: Pelican   # птица
+    aliases: [пеликен]
+  - canonical: Mango
+    fuzzy: true
+  - canonical: UFO
+people: [Матвей]
+exceptions: []
+"""
+
+NEW = """\
+# новый список
+terms:
+
+  # --- Фрукты ---
+  - canonical: Mango
+    aliases: [мэнго]
+    fuzzy: false
+  - canonical: апельсин   # русский термин
+    aliases: [апильсин]
+  # --- Разное ---
+  - canonical: Pelican
+    aliases: [пеликен, пиликан]
+  - canonical: UFO
+    fuzzy: false
+  - canonical: 8Wave   # новое
+    aliases: [эйт-вейв]
+    fuzzy: false
+people: [Матвей, Мария]
+exceptions: [пеликан]
+"""
+
+
+def test_merge_adds_a_new_glossary_and_keeps_the_owners_file(cfg, tmp_path, capsys):
+    """Слияние не переписывает рабочий файл: его строки и комментарии на месте, новые термины приходят со своими
+    комментариями, к общим добавляются варианты; разные явные признаки fuzzy не решаются за владельца."""
+    conf = tmp_path / "config.toml"
+    path = cfg.glossary_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(WORK, encoding="utf-8")
+    other = tmp_path / "new.yaml"
+    other.write_text(NEW, encoding="utf-8")
+    c = ["--config", str(conf)]
+
+    assert main(c + ["glossary", "merge", str(other), "--dry-run", "--json"]) == 0
+    probe = json.loads(capsys.readouterr().out)
+    assert probe["written"] is False and path.read_text(encoding="utf-8") == WORK
+    assert probe["terms_added"] == ["апельсин", "8Wave"]
+
+    assert main(c + ["glossary", "merge", str(other)]) == 0
+    out = capsys.readouterr().out
+    assert "терминов добавлено: 2" in out and "Mango" in out          # противоречие по fuzzy — в списке
+    text = path.read_text(encoding="utf-8")
+    assert path.with_name("glossary.yaml.bak").read_text(encoding="utf-8") == WORK
+    assert text.startswith("# мой глоссарий\nterms:\n  - canonical: Pelican   # птица\n")   # чужие строки на месте
+    for comment in ("# мой глоссарий", "# птица", "# --- Фрукты ---", "# русский термин", "# --- Разное ---", "# новое"):
+        assert comment in text
+    assert text.index("# --- Фрукты ---") < text.index("апельсин") < text.index("# --- Разное ---") < text.index("8Wave")
+    g = gloss.read(path)
+    terms = {t.canonical: t for t in g.terms}
+    assert list(terms) == ["Pelican", "Mango", "UFO", "апельсин", "8Wave"]
+    assert terms["Pelican"].aliases == ("пеликен", "пиликан")
+    assert terms["Mango"].aliases == ("мэнго",) and terms["Mango"].fuzzy is True     # явный признак владельца
+    assert terms["UFO"].fuzzy is False                  # в рабочем признака не было — взят из нового
+    assert terms["8Wave"].fuzzy is False and terms["апельсин"].aliases == ("апильсин",)
+    assert g.people == ["Матвей", "Мария"] and g.exceptions == ["пеликан"]
+
+    assert main(c + ["glossary", "merge", str(other), "--json"]) == 0      # второй раз добавлять нечего
+    again = json.loads(capsys.readouterr().out)
+    assert again["terms_added"] == [] and again["aliases_added"] == 0 and gloss.read(path).stats() == g.stats()
+
+
+def test_merge_does_not_choose_between_two_owners_of_a_variant(cfg, tmp_path, capsys):
+    path = cfg.glossary_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(WORK, encoding="utf-8")
+    other = tmp_path / "new.yaml"
+    other.write_text("terms:\n  - canonical: Penguin\n    aliases: [пеликен]\n", encoding="utf-8")
+    assert main(["--config", str(tmp_path / "config.toml"), "glossary", "merge", str(other)]) == 1
+    captured = capsys.readouterr()
+    assert "не изменён" in captured.err and "Penguin" in captured.out and "Pelican" in captured.out
+    assert path.read_text(encoding="utf-8") == WORK and not path.with_name("glossary.yaml.bak").exists()
+
+
+def test_merge_into_a_missing_or_list_style_file(tmp_path):
+    path = tmp_path / "glossary.yaml"
+    other = tmp_path / "new.yaml"
+    other.write_text(NEW, encoding="utf-8")
+    res = gloss.merge_file(path, other)
+    assert res["written"] and res["backup"] is None and gloss.read(path).stats()["terms"] == 5
+    path.write_text("terms:\n  - canonical: UFO\npeople:\n  - Матвей\nexceptions:\n  - манго\n", encoding="utf-8")
+    gloss.merge_file(path, other)
+    g = gloss.read(path)
+    assert g.people == ["Матвей", "Мария"] and g.exceptions == ["манго", "пеликан"] and len(g.terms) == 5
+
+
 def test_empty_glossary_file_explains_itself_and_takes_new_terms(tmp_path):
     p = tmp_path / "glossary.yaml"
     gloss.write(p, gloss.Glossary())

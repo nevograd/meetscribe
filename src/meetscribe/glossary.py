@@ -502,27 +502,32 @@ def add_alias(path: Path, canonical: str, alias: str) -> Glossary:
         at = _find_term(lines, existing.canonical)
         if at is None:
             return False
-        indent = re.match(r"\s*", lines[at]).group() + "  "
-        end = _entry_end(lines, at)
-        for i in range(at + 1, end):
-            m = re.match(r"^(\s*aliases:\s*)\[(.*)\](\s*(?:#.*)?)$", lines[i])
-            if m:
-                inner = m.group(2).strip()
-                lines[i] = f"{m.group(1)}[{inner + ', ' if inner else ''}{quote(alias)}]{m.group(3)}"
-                return True
-            if re.match(r"^\s*aliases:\s*(#.*)?$", lines[i]):          # варианты столбиком: «- вариант» на строку
-                last = i
-                for j in range(i + 1, end):
-                    if re.match(r"^\s*-\s", lines[j]):
-                        last = j
-                item_indent = re.match(r"\s*", lines[last]).group() if last > i else indent + "  "
-                lines.insert(last + 1, f"{item_indent}- {quote(alias)}")
-                return True
-        lines.insert(at + 1, f"{indent}aliases: {_flow([alias])}")
+        _append_alias(lines, at, alias)
         return True
 
     done = _try_lines(path, edit, lambda g: g.terms == wanted.terms)
     return done if done is not None else _rewrite(path, change)
+
+
+def _append_alias(lines: list[str], at: int, alias: str) -> None:
+    """Дописывает вариант в запись термина, которая начинается строкой at (список в строку или столбиком)."""
+    indent = re.match(r"\s*", lines[at]).group() + "  "
+    end = _entry_end(lines, at)
+    for i in range(at + 1, end):
+        m = re.match(r"^(\s*aliases:\s*)\[(.*)\](\s*(?:#.*)?)$", lines[i])
+        if m:
+            inner = m.group(2).strip()
+            lines[i] = f"{m.group(1)}[{inner + ', ' if inner else ''}{quote(alias)}]{m.group(3)}"
+            return
+        if re.match(r"^\s*aliases:\s*(#.*)?$", lines[i]):          # варианты столбиком: «- вариант» на строку
+            last = i
+            for j in range(i + 1, end):
+                if re.match(r"^\s*-\s", lines[j]):
+                    last = j
+            item_indent = re.match(r"\s*", lines[last]).group() if last > i else indent + "  "
+            lines.insert(last + 1, f"{item_indent}- {quote(alias)}")
+            return
+    lines.insert(at + 1, f"{indent}aliases: {_flow([alias])}")
 
 
 def add_exception(path: Path, word: str) -> Glossary:
@@ -591,3 +596,227 @@ def _insert_term(lines: list[str], term: Term) -> bool:
         end -= 1
     lines[end:end] = _term_lines(term)
     return True
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Слияние с другим файлом (`meetscribe glossary merge <файл>`): владелец собрал новый список терминов и хочет
+# добавить его к рабочему. Рабочий файл не переписывается: новые термины дописываются вместе со своими
+# комментариями, к общим добавляются варианты, имена и исключения — в конец списков. Противоречия программа не
+# решает за владельца: если вариант оказался у двух терминов, файл не меняется вовсе, а разные явные признаки
+# fuzzy остаются как в рабочем файле — и то и другое попадает в список противоречий.
+
+_CANONICAL = re.compile(r"^(\s*)-\s*canonical:\s*(.*?)\s*(?:#.*)?$")
+
+
+def _canonical_at(line: str) -> str | None:
+    m = _CANONICAL.match(line)
+    return nfc(m.group(2).strip("\"'")) if m else None
+
+
+def _has_key(lines: list[str], at: int, key: str) -> bool:
+    return any(re.match(rf"^\s*{key}:", lines[i]) for i in range(at + 1, _entry_end(lines, at)))
+
+
+def _terms_end(lines: list[str]) -> int | None:
+    start = next((i for i, line in enumerate(lines) if re.match(r"^terms:\s*(#.*)?$", line)), None)
+    if start is None:
+        return None
+    for i in range(start + 1, len(lines)):
+        if re.match(r"^\S", lines[i]) and not lines[i].startswith("#"):
+            return i
+    return len(lines)
+
+
+def _term_blocks(lines: list[str]) -> list[tuple[str, list[str], bool]]:
+    """Записи раздела terms вместе с комментариями над ними: [(canonical, строки, задан ли fuzzy явно)]."""
+    start = next((i for i, line in enumerate(lines) if re.match(r"^terms:\s*(#.*)?$", line)), None)
+    end = _terms_end(lines)
+    if start is None or end is None:
+        return []
+    out: list[tuple[str, list[str], bool]] = []
+    pending: list[str] = []
+    i = start + 1
+    while i < end:
+        canonical = _canonical_at(lines[i])
+        if canonical is None:
+            pending.append(lines[i])
+            i += 1
+            continue
+        stop = min(_entry_end(lines, i), end)
+        body = lines[i:stop]
+        tail: list[str] = []
+        while len(body) > 1 and (not body[-1].strip() or body[-1].lstrip().startswith("#")):
+            tail.insert(0, body.pop())                 # комментарий перед следующей записью — уже её
+        out.append((canonical, pending + body, _has_key(lines, i, "fuzzy")))
+        pending = tail
+        i = stop
+    return out
+
+
+def _reindent(block: list[str], delta: int) -> list[str]:
+    if delta > 0:
+        return [(" " * delta + line) if line.strip() else line for line in block]
+    if delta < 0:
+        return [line[min(-delta, len(line) - len(line.lstrip())):] for line in block]
+    return block
+
+
+def _extend_list(lines: list[str], key: str, words: list[str]) -> bool:
+    """Дописывает слова в список people или exceptions (в строку или столбиком); раздела нет — добавляет его."""
+    if not words:
+        return True
+    for i, line in enumerate(lines):
+        m = re.match(rf"^({key}:\s*)\[(.*)\](\s*(?:#.*)?)$", line)
+        if m:
+            inner = m.group(2).strip()
+            lines[i] = f"{m.group(1)}[{inner + ', ' if inner else ''}{', '.join(quote(w) for w in words)}]{m.group(3)}"
+            return True
+        if re.match(rf"^{key}:\s*(#.*)?$", line):
+            last = i
+            for j in range(i + 1, len(lines)):
+                if re.match(r"^\S", lines[j]) and not lines[j].startswith("#"):
+                    break
+                if re.match(r"^\s*-\s", lines[j]):
+                    last = j
+            indent = re.match(r"\s*", lines[last]).group() if last > i else "  "
+            lines[last + 1:last + 1] = [f"{indent}- {quote(w)}" for w in words]
+            return True
+        if re.match(rf"^{key}:", line):
+            return False                               # список записан как-то иначе — не угадываем
+    while lines and not lines[-1].strip():
+        lines.pop()
+    lines += [f"{key}: {_flow(words)}", ""]
+    return True
+
+
+def _shape(g: Glossary) -> dict:
+    """То, что глоссарий значит (без порядка и написания вариантов), — для сверки слитого файла с задуманным."""
+    return {"terms": {repl.norm(t.canonical): (t.canonical, frozenset(map(repl.norm, t.aliases)), t.fuzzy,
+                                               frozenset(map(repl.norm, t.context))) for t in g.terms},
+            "people": frozenset(map(repl.norm, g.people)), "exceptions": frozenset(map(repl.norm, g.exceptions))}
+
+
+def merge_file(path: Path, other: Path, dry_run: bool = False) -> dict:
+    """Сливает файл глоссария other с рабочим path (см. выше). Ответ: что добавлено, противоречия, записан ли файл.
+    GlossaryError — если один из файлов не читается или слить построчно не получилось (файл тогда не тронут)."""
+    path, other = Path(path), Path(other)
+    old_text = path.read_text(encoding="utf-8") if path.exists() else ""
+    old = loads(old_text, str(path)) if old_text.strip() else Glossary(source=str(path))
+    new = read(other)
+    other_lines = other.read_text(encoding="utf-8").split("\n")
+    lines = (old_text or dumps(Glossary())).split("\n")
+    for i, line in enumerate(lines):                   # «terms: []» — раздел пока пустой: записи пойдут столбиком
+        m = re.match(r"^terms:\s*\[\s*\](\s*#.*)?$", line)
+        if m:
+            lines[i] = "terms:" + (m.group(1) or "")
+    new_blocks = {repl.norm(c): (c, block, explicit) for c, block, explicit in _term_blocks(other_lines)}
+    old_flags = {repl.norm(c): explicit for c, _block, explicit in _term_blocks(lines)}
+    res: dict = {"path": str(path), "source": str(other), "dry_run": dry_run, "written": False, "backup": None,
+                 "terms_added": [], "aliases_added": 0, "fuzzy_set": [], "people_added": [], "exceptions_added": [],
+                 "conflicts": [], "blocking": False, "warnings": list(new.warnings)}
+    conflicts = res["conflicts"]
+
+    owners: dict[str, set[str]] = {}
+    for t in old.terms + new.terms:
+        for a in t.aliases + t.context:
+            owners.setdefault(repl.norm(a), set()).add(repl.norm(t.canonical))
+    names = {repl.norm(t.canonical): t.canonical for t in old.terms + new.terms}
+    for a, who in owners.items():
+        if len(who) > 1:
+            conflicts.append({"kind": "alias_twice", "blocking": True,
+                              "text": f"вариант «{a}» есть у терминов {', '.join('«' + names[w] + '»' for w in sorted(who))}"})
+        elif a in names and a not in who:
+            conflicts.append({"kind": "alias_is_term", "blocking": True,
+                              "text": f"вариант «{a}» термина «{names[next(iter(who))]}» совпадает с термином «{names[a]}»"})
+    words = {repl.norm(x): x for x in old.exceptions + new.exceptions}
+    for w, word in words.items():
+        if w in owners or w in names:
+            conflicts.append({"kind": "exception_is_term", "blocking": False,
+                              "text": f"исключение «{word}» — это и термин или вариант термина; заменяться оно будет"})
+
+    old_index = {repl.norm(t.canonical): t for t in old.terms}
+    wanted_terms: list[Term] = list(old.terms)
+    edits: list[tuple[str, list[str], bool]] = []    # (канон в рабочем файле, варианты к добавлению, поставить fuzzy: false)
+    appended: list[list[str]] = []
+    carry: list[str] = []
+    base_indent = next((len(_CANONICAL.match(x).group(1)) for x in lines if _CANONICAL.match(x)), 2)
+    for t in new.terms:
+        key = repl.norm(t.canonical)
+        o = old_index.get(key)
+        c, block, explicit = new_blocks.get(key, (t.canonical, _term_lines(t), not t.fuzzy))
+        first = next((i for i, x in enumerate(block) if _CANONICAL.match(x)), 0)
+        if o is None:
+            m = _CANONICAL.match(block[first])
+            delta = base_indent - len(m.group(1)) if m else 0
+            appended.append(_reindent(carry + block, delta))
+            carry = []
+            wanted_terms.append(t)
+            res["terms_added"].append(t.canonical)
+            continue
+        # общий термин: комментарии над его записью (обычно заголовок раздела) переходят к следующему новому
+        carry += [x for x in block[:first] if x.strip()]
+        if t.canonical != o.canonical:
+            conflicts.append({"kind": "spelling", "blocking": False,
+                              "text": f"термин «{o.canonical}» в новом файле написан «{t.canonical}» — оставлено прежнее"})
+        have = {repl.norm(a) for a in o.aliases + o.context}
+        add = [a for a in t.aliases if repl.norm(a) not in have and repl.norm(a) != key]
+        lost = [a for a in t.context if repl.norm(a) not in have]
+        if lost:
+            conflicts.append({"kind": "context_only", "blocking": False,
+                              "text": f"термин «{o.canonical}»: варианты «только по смыслу» ({', '.join(lost)}) "
+                                      f"сами не переносятся — допишите их руками"})
+        fuzzy = o.fuzzy
+        set_false = False
+        if t.fuzzy != o.fuzzy and explicit:
+            if old_flags.get(key):
+                conflicts.append({"kind": "fuzzy", "blocking": False,
+                                  "text": f"термин «{o.canonical}»: в рабочем файле fuzzy: {str(o.fuzzy).lower()}, "
+                                          f"в новом — {str(t.fuzzy).lower()}; оставлено как в рабочем"})
+            elif not t.fuzzy:
+                fuzzy, set_false = False, True         # в рабочем признака не было (по умолчанию true)
+                res["fuzzy_set"].append(o.canonical)
+        if add or set_false:
+            edits.append((o.canonical, add, set_false))
+            res["aliases_added"] += len(add)
+        wanted_terms[wanted_terms.index(o)] = Term(o.canonical, o.aliases + tuple(add), fuzzy, o.context)
+    people = [p for p in new.people if repl.norm(p) not in {repl.norm(x) for x in old.people}]
+    exceptions = [w for w in new.exceptions if repl.norm(w) not in {repl.norm(x) for x in old.exceptions}]
+    res["people_added"], res["exceptions_added"] = people, exceptions
+    res["blocking"] = any(c["blocking"] for c in conflicts)
+    if res["blocking"]:
+        return res
+
+    for canonical, add, set_false in edits:
+        at = _find_term(lines, canonical)
+        if at is None:
+            raise GlossaryError(f"в {path.name} не нашлась запись термина «{canonical}»")
+        for a in add:
+            _append_alias(lines, at, a)
+        if set_false:
+            lines.insert(at + 1, " " * (len(_CANONICAL.match(lines[at]).group(1)) + 2) + "fuzzy: false")
+    if appended:
+        end = _terms_end(lines)
+        if end is None:
+            raise GlossaryError(f"в {path.name} нет раздела terms")
+        while end > 0 and not lines[end - 1].strip():
+            end -= 1
+        stamp = [f"{' ' * base_indent}# --- добавлено из {other.name} ---"]
+        lines[end:end] = [""] + stamp + [x for block in appended for x in block]
+    if not (_extend_list(lines, "people", people) and _extend_list(lines, "exceptions", exceptions)):
+        raise GlossaryError(f"в {path.name} списки people или exceptions записаны непривычно — допишите их руками")
+    text = "\n".join(lines)
+    merged = loads(text, str(path))
+    wanted = Glossary(wanted_terms, old.people + people, old.exceptions + exceptions)
+    if _shape(merged) != _shape(wanted):
+        raise GlossaryError("слить построчно не получилось: результат расходится с задуманным — файл не тронут")
+    res["stats"] = merged.stats()
+    if dry_run:
+        return res
+    if path.exists():
+        _backup(path)
+        res["backup"] = str(path.with_name(path.name + ".bak"))
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, text)
+    res["written"] = True
+    return res
