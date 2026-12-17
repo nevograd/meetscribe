@@ -63,6 +63,7 @@ BIASABLE = ("gigaam", "gigaam_v4_rnnt", "gigaam_v4_rnnt_raw")      # подсв�
 CONTEXTUAL = ("qwen3_asr_0.6b",)        # у этих «+bias» — термины глоссария в запросе модели (без веса)
 CONTEXT_FORMAT = 2                      # как термины складываются в запрос (asr/qwen3.py); входит в ключ кэша
 BIAS_SHARE = 6 / 8                      # правило для подсветки: полнота терминов выше хотя бы в 6 окнах из 8
+EXTRA_SLACK = 5                         # и лишних терминов не больше чем вдвое (или на 5, если их почти нет)
 _BIAS = re.compile(r"bias(?:-(canonical|aliases|both))?(?:@(\d+(?:\.\d+)?))?")
 CURRENT = "gigaam"                      # модель приложения: с ней сравнивают кандидатов
 WIN_SHARE = 5 / 8                       # правило решения: кандидат лучше хотя бы в 5 окнах из 8
@@ -509,7 +510,10 @@ def score(cfg: Config, glossary: Glossary, systems: list[str], parsed: dict, win
         rec["words"] = round(sum(len(w.get(s, [])) for w in norm_words) / n)
         mark = own.get(s, [0, 0])
         rec["own_words"] = {"count": mark[0], "share": round(mark[0] / mark[1], 4) if mark[1] else None}
-        rec["terms"] = term_stats(s, before, after, pools, applied[s], live, family)
+        # судьи по терминам — системы без подсказок: подсказанная модель пишет термины и там, где их не было,
+        # и «подтверждала» бы чужие замены и прятала лишние
+        rec["terms"] = term_stats(s, before, after, pools, applied[s], [x for x in live if x == s or parsed[x][3] is None],
+                                  family)
         minutes = sum(w["to"] - w["from"] for w in windows) / 60
         rec["run"] = {"recognize_s": data["recognize_s"], "load_s": data["load_s"], "sound_s": data["sound_s"],
                       "s_per_10min": round(data["recognize_s"] / minutes * 10, 1) if minutes else None,
@@ -623,8 +627,11 @@ def compare_bias(systems, errors, parsed, windows, results) -> list[dict]:
         wins = sum(1 for i in voting if a[i] is not None and b[i] is not None and a[i] > b[i])
         losses = sum(1 for i in voting if a[i] is not None and b[i] is not None and a[i] < b[i])
         e1, e0 = mine["estimate_outside"]["mean"], theirs["estimate_outside"]["mean"]
+        x1, x0 = mine["terms"]["extra"], theirs["terms"]["extra"]
+        # третья проверка строже правила владельца, не мягче: подсказка не должна вписывать термины туда, где их нет
         checks = {"windows": bool(voting) and wins >= BIAS_SHARE * len(voting),
-                  "outside": e1 is None or e0 is None or e1 <= e0}
+                  "outside": e1 is None or e0 is None or e1 <= e0,
+                  "extra": x1 is None or x0 is None or x1 <= x0 + max(EXTRA_SLACK, x0)}
         out.append({"system": s, "reference": ref, "wins": wins, "losses": losses, "of": len(voting),
                     "recall": [mine["terms"]["recall_after"], theirs["terms"]["recall_after"]],
                     "outside": [e1, e0], "extra": [mine["terms"]["extra"], theirs["terms"]["extra"]],
@@ -806,7 +813,8 @@ def report(summary: dict) -> str:
                     f"ошибка вне глоссария {_pct(c['outside'][0])} против {_pct(c['outside'][1])}; лишних терминов "
                     f"{c['extra'][0]} против {c['extra'][1]}",
                 f"  правило: окна (не меньше {BIAS_SHARE * c['of']:.0f}) — {ok[c['checks']['windows']]}, ошибка вне "
-                f"глоссария не выше — {ok[c['checks']['outside']]} -> "
+                f"глоссария не выше — {ok[c['checks']['outside']]}, лишних терминов не вдвое больше — "
+                f"{ok[c['checks'].get('extra', True)]} -> "
                 + ("выполнено; включать ли, решаете вы" if c["rule_met"] else "не выполнено: подсказку не включать")]
     rows = [("пара систем", "расхождение", *[str(i + 1) for i in range(n)])]
     for pair, rec in summary["distances"].items():

@@ -271,11 +271,44 @@ def test_bias_is_measured_against_the_same_model_with_glossary(talk):
     c, = res["bias"]
     assert c["reference"] == "gigaam+glossary" and (c["wins"], c["losses"], c["of"]) == (0, 0, 2)
     assert c["outside"][0] > c["outside"][1]                       # вставка испортила обычный текст
-    assert c["checks"] == {"windows": False, "outside": False} and not c["rule_met"]
+    assert c["checks"] == {"windows": False, "outside": False, "extra": True} and not c["rule_met"]
     shown = asrbench.report(res)
     assert "против gigaam+glossary" in shown and "подсказку не включать" in shown and "вес 4, записей 2" in shown
     rows = list(csv.DictReader(open(cfg.root / "out" / "bench_consensus.csv", encoding="utf-8")))
     assert rows[2]["bias"] == "canonical@4:2" and rows[2]["terms_extra"] == "1"
+
+
+class LoneTermAsr(BiasedAsr):
+    """Whisper один пишет лишний термин — его «лишний» должен остаться лишним, кто бы ещё ни сыпал терминами."""
+
+    def words(self):
+        w = super().words()
+        return w + ["Pelican"] if self.backend == "whisper_mlx" else w
+
+
+class ChattyAsr(LoneTermAsr):
+    """Подсказка, которую модель переписывает в ответ: термины сыплются и там, где их не говорили."""
+
+    def words(self):
+        w = super().words()
+        return w + ["Pelican", "walnut"] * 4 if self.bias else w
+
+
+def test_hint_that_pours_terms_is_not_a_judge_and_fails_the_rule(talk):
+    cfg, sd = talk
+    plan = [{"audio": sd, "windows": [(0, 20), (20, 40)], "decide": True}]
+    systems = ["gigaam", "gigaam+bias-canonical@4", "parakeet", "whisper"]
+    alone = asrbench.run(cfg, plan, gloss.loads(GLOSSARY), ["gigaam", "parakeet", "whisper"], cfg.root / "a",
+                         log=lambda m: None, backend_for=lambda c: LoneTermAsr(c.backend))
+    res = asrbench.run(cfg, plan, gloss.loads(GLOSSARY), systems, cfg.root / "b", log=lambda m: None,
+                       backend_for=lambda c: ChattyAsr(c.backend))
+    assert alone["systems"]["whisper"]["terms"]["extra"] >= 1
+    for s in ("gigaam", "parakeet", "whisper"):                    # чужие «лишние» и «неподтверждённые» — как без неё
+        for k in ("extra", "unconfirmed"):
+            assert res["systems"][s]["terms"][k] == alone["systems"][s]["terms"][k], (s, k)
+    c, = res["bias"]
+    assert c["extra"][0] >= 10 and c["checks"]["extra"] is False and not c["rule_met"]
+    assert "лишних терминов не вдвое больше — нет" in asrbench.report(res)
 
 
 def test_window_past_the_end_of_the_recording_is_left_out(talk):
