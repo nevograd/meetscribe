@@ -90,6 +90,10 @@ class AsrCfg:
     # выравнивание громкости в копии звука для распознавания: off | loudnorm | dynaudnorm (audio.NORMALIZE).
     # Диаризация и отпечатки голосов считаются по невыровненному звуку — как у образцов в базе голосов
     normalize: str = "off"
+    # подсветка терминов глоссария при распознавании (только GigaAM, asr/bias.py): off | canonical | aliases | both;
+    # вес — прибавка к оценке термина целиком (логарифм вероятности). Включать — по бенчмарку (`bench`, gigaam+bias)
+    bias: str = "off"
+    bias_weight: float = 3.0
     glossary: list[str] = field(default_factory=list)
     # замены после распознавания, для любой модели: [{"to": "8Wave", "from": ["эйт-вейв", "эйтвэйв"]}] (replacements.py)
     replacements: list[dict] = field(default_factory=list)

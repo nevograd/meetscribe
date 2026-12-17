@@ -51,6 +51,7 @@ class Pipeline:
         self._diar_given = diarizer is not None
         self.log = log
         self.asr_info: dict | None = None         # какая модель распознавала (из шага, если он шёл отдельным процессом)
+        self._bias: dict | None = None            # подсветка терминов у этой модели: включена ли и сколько записей
         self._glossary: gloss.Glossary | None = None
         self.glossary_error: str | None = None
         self.last_words: list | None = None       # слова реплик последней собранной встречи (для постобработки)
@@ -306,10 +307,43 @@ class Pipeline:
         return data
 
     def _asr_data(self, wav: Path, hints: list[str]) -> dict:
+        bias = self._bias_on()
         words = self.asr.transcribe(wav, hints, self.cfg.asr.language)
-        return {"words": [[w.start, w.end, w.text, w.prob] for w in words],
-                "backend": getattr(self.asr, "name", self.cfg.asr.backend),
-                "model": getattr(self.asr, "model_id", self.cfg.asr.model)}
+        out = {"words": [[w.start, w.end, w.text, w.prob] for w in words],
+               "backend": getattr(self.asr, "name", self.cfg.asr.backend),
+               "model": getattr(self.asr, "model_id", self.cfg.asr.model)}
+        if bias is not None:
+            out["bias"] = bias
+        return out
+
+    def _bias_on(self) -> dict | None:
+        """Подсветка терминов при распознавании ([asr] bias; asr/bias.py). Только у модели, которая её умеет (GigaAM).
+        Не включилась — распознаём как обычно, а причина уходит в заметки встречи."""
+        mode = self.cfg.asr.bias
+        if mode == "off" or not hasattr(self.asr, "set_bias"):
+            return None
+        if self._bias is None:
+            try:
+                from .asr import bias
+
+                self._bias = {"mode": mode, **self.asr.set_bias(bias.phrases(self.glossary, mode), self.cfg.asr.bias_weight)}
+            except Exception as e:  # noqa: BLE001 - подсветка — добавка: без неё распознавание обычное
+                self._bias = {"mode": mode, "error": f"{type(e).__name__}: {e}"[:300]}
+                try:
+                    self.asr.set_bias([], 0)
+                except Exception:  # noqa: BLE001
+                    pass
+        return self._bias
+
+    def bias_key(self) -> str | None:
+        """Часть ключа шага распознавания: от подсветки зависит текст, а от неё — глоссарий и вес."""
+        if self.cfg.asr.bias == "off" or self.cfg.asr.backend != "gigaam":
+            return None
+        from .asr.bias import VERSION
+
+        g = self.glossary
+        return "bias=" + stages.digest(VERSION, self.cfg.asr.bias, self.cfg.asr.bias_weight,
+                                       [[t.canonical, list(t.aliases)] for t in g.terms], g.exceptions)
 
     def _diar_data(self, wav: Path) -> dict:
         d = self.diarizer.diarize(wav)
@@ -379,12 +413,20 @@ class Pipeline:
                 # подсказку из терминов понимает только Whisper: у остальных моделей глоссарий на результат не влияет
                 key = stages.digest("asr", ASR_STAGE, store.file_hash(path), cfg.asr.backend, cfg.asr.model,
                                     cfg.asr.language, hints if cfg.asr.backend == "whisper_mlx" else None,
-                                    *([f"normalize={mode}"] if mode != "off" else []))
+                                    *([f"normalize={mode}"] if mode != "off" else []),
+                                    *([b] if (b := self.bias_key()) else []))
             data = self._heavy(f"распознавание {track}", f"asr:{cfg.asr.backend}", f"asr_{track}", key, session_dir,
                                asr_wav, store, gate, self._asr_given, lambda w=asr_wav: self._asr_data(w, hints))
             if mode != "off" and not any("выровненной" in n for n in notes):
                 notes.append(f"распознавание шло по копии звука с выровненной громкостью ({mode})")
             words = [Word(*w) for w in data["words"]]
+            b = data.get("bias")
+            if b and b.get("error") and not any("подсветка терминов" in n for n in notes):
+                notes.append(f"подсветка терминов не включилась ({b['error']}) — распознано как обычно")
+                self.log(notes[-1])
+            elif b and not any("подсветка терминов" in n for n in notes):
+                notes.append(f"распознавание с подсветкой терминов: {b.get('phrases', 0)} записей глоссария "
+                             f"({b['mode']}, вес {b.get('weight')})")
             self.asr_info = {"backend": data.get("backend") or cfg.asr.backend,
                              "model": data.get("model") or cfg.asr.model}
             if stats is not None:

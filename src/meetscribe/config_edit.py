@@ -66,6 +66,29 @@ def _check_summary_mode(dotted: str, value) -> str:
 NORMALIZE_MODES = ("off", "loudnorm", "dynaudnorm")           # те же, что в audio.NORMALIZE, и «выключено»
 
 
+def _check_bias(dotted: str, value) -> str:
+    from .asr.bias import MODES
+
+    if isinstance(value, bool):                            # выключатель в окне настроек: «вкл» — правильные написания
+        return "canonical" if value else "off"
+    value = _check_text(dotted, value)
+    if value.lower() in ("true", "false"):                 # то же из командной строки (так шлёт и окно настроек)
+        return "canonical" if value.lower() == "true" else "off"
+    if value not in MODES:
+        raise ConfigEditError(f"{dotted}: можно {', '.join(MODES)}")
+    return value
+
+
+def _check_bias_weight(dotted: str, value) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ConfigEditError(f"{dotted}: нужно число") from None
+    if isinstance(value, bool) or not 0.5 <= number <= 10:
+        raise ConfigEditError(f"{dotted}: от 0.5 до 10")
+    return number
+
+
 def _check_normalize(dotted: str, value) -> str:
     if isinstance(value, bool):                            # выключатель в окне настроек: «вкл» — способ по умолчанию
         return "dynaudnorm" if value else "off"
@@ -225,6 +248,8 @@ EDITABLE: dict[str, tuple[type, object]] = {
     "output.raw_keep_days": (int, _check_days),
     "asr.backend": (str, _check_backend),
     "asr.normalize": (str, _check_normalize),
+    "asr.bias": (str, _check_bias),
+    "asr.bias_weight": (float, _check_bias_weight),
     "asr.glossary": (list, _check_glossary),
     "asr.replacements": (list, _check_replacements),
     "summary.enabled": (bool, _check_bool),
@@ -250,6 +275,7 @@ EDITABLE: dict[str, tuple[type, object]] = {
 LOCAL_KEYS = frozenset({"asr.glossary", "asr.replacements", "speakers.self_name", "paths.recordings",
                         "paths.glossary", "postprocess.glossary_enabled", "postprocess.glossary_v2",
                         "postprocess.llm.enabled", "speakers.weak_voice_threshold", "asr.normalize",
+                        "asr.bias", "asr.bias_weight",
                         "summary.mode", "summary.continuity", "summary.local_fallback_model", "summary.share_glossary",
                         "postprocess.llm.backend", "postprocess.llm.model", "postprocess.llm.base_url",
                         "summary.enabled", "summary.backend", "summary.claude_model",

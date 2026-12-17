@@ -51,6 +51,7 @@ def test_personal_lists_are_written_to_the_local_file_only(tmp_path):
     assert LOCAL_KEYS == {"asr.glossary", "asr.replacements", "speakers.self_name", "paths.recordings",
                           "paths.glossary", "postprocess.glossary_enabled", "postprocess.glossary_v2",
                           "postprocess.llm.enabled", "speakers.weak_voice_threshold", "asr.normalize",
+                          "asr.bias", "asr.bias_weight",
                           "postprocess.llm.backend", "postprocess.llm.model", "postprocess.llm.base_url",
                           "summary.mode", "summary.continuity", "summary.local_fallback_model", "summary.share_glossary",
                           "summary.enabled", "summary.backend", "summary.claude_model",

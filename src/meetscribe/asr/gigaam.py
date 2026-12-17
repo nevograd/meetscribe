@@ -5,7 +5,9 @@
 
 GigaAM обучена на коротких фразах, поэтому длинную запись режем по паузам (Silero VAD, куски до 20 с)
 и распознаём по кускам. Модель отдаёт подслова и время, когда каждое из них «выпало» из декодера;
-слова собирает words_from_tokens(). Глоссарий не используется. Язык — только русский.
+слова собирает words_from_tokens(). Язык — только русский. Глоссарий при распознавании — только если включена
+подсветка терминов ([asr] bias, asr/bias.py: свой цикл выбора токенов у загруженной модели); иначе термины правятся
+после распознавания.
 
 v4 (класс GigaAMv4) отличается набором файлов: у неё два декодера (rnnt и ctc) и два вывода на каждый — «сырой»
 и e2e, с пунктуацией. Нужен onnx-asr не старше 0.13; код из репозитория модели не запускается и здесь.
@@ -113,6 +115,21 @@ class GigaAM:
         self.cfg = cfg
         self._model = None
         self._asr = None
+        self.bias_info: dict | None = None
+
+    def set_bias(self, items: list[str], weight: float) -> dict:
+        """Подсветка терминов (asr/bias.py) для всего дальнейшего распознавания этой моделью; пустой список или
+        вес 0 — выключить. Ответ: {"phrases": сколько терминов вошло, "weight"}."""
+        from . import bias
+
+        self.load()
+        self.bias_info = bias.attach(self._asr.asr, items, weight)
+        return self.bias_info
+
+    def bias_stats(self) -> dict | None:
+        """Сколько раз с начала подсветки термин пробовали, дописали и взяли (asr/bias.py)."""
+        stats = getattr(self._asr.asr, "_bias_stats", None) if self._asr is not None else None
+        return dict(stats) if stats else None
 
     def _load_asr(self):
         import onnx_asr  # type: ignore
