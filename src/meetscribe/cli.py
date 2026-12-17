@@ -413,7 +413,8 @@ def cmd_models(cfg: Config, args) -> int:
     """Модели распознавания: список с состоянием и скачивание (для окна настроек приложения)."""
     from .modelstore import ModelError, download, get_spec, list_models
     if args.action == "list":
-        models = list_models(cfg.asr.backend, cfg.models_state_path)
+        # модели только для сравнения (Whisper) в окне не показываются, если их не выбрали руками в файле
+        models = [m for m in list_models(cfg.asr.backend, cfg.models_state_path) if m["selectable"] or m["selected"]]
         if args.json:
             from . import minutes
             from .modelstore import summary_status

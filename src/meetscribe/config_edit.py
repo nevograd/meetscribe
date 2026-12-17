@@ -26,6 +26,7 @@ GLOSSARY_MAX_TERMS = 60
 GLOSSARY_MAX_TERM_LEN = 40
 GLOSSARY_MAX_CHARS = 600
 ASR_BACKENDS = ("whisper_mlx", "parakeet", "gigaam")        # те же, что в modelstore.MODELS (сверяет тест)
+BENCH_ONLY = ("whisper_mlx",)        # только для сравнения моделей: для встреч не выбирается (modelstore, selectable)
 
 
 class ConfigEditError(Exception):
@@ -103,6 +104,10 @@ def _check_backend(dotted: str, value) -> str:
     value = _check_text(dotted, value)
     if value not in ASR_BACKENDS:
         raise ConfigEditError(f"{dotted}: неизвестная модель {value!r}. Можно: {', '.join(ASR_BACKENDS)}")
+    if value in BENCH_ONLY:
+        usable = ", ".join(b for b in ASR_BACKENDS if b not in BENCH_ONLY)
+        raise ConfigEditError(f"{dotted}: {value} — только для сравнения моделей (meetscribe bench, compare); "
+                              f"для встреч: {usable}")
     return value
 
 

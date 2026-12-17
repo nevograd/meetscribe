@@ -83,7 +83,7 @@ DEFAULT_HALLUCINATIONS = [
 
 @dataclass
 class AsrCfg:
-    backend: str = "whisper_mlx"
+    backend: str = "gigaam"          # Whisper — только для сравнения моделей (config_edit.BENCH_ONLY)
     model: str = "mlx-community/whisper-large-v3-turbo"
     language: str = "ru"
     min_track_db: float = -55.0

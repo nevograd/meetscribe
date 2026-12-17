@@ -52,7 +52,7 @@ max_wait_min = 30.0                    # сколько минут ждать с
 isolate      = true                    # распознавание и диаризация — отдельными процессами: их память возвращается системе
 
 [asr]
-backend  = "gigaam"               # whisper_mlx | parakeet | gigaam — выбирается в настройках приложения
+backend  = "gigaam"               # gigaam | parakeet — выбирается в настройках приложения; whisper_mlx — только для сравнения моделей
 model    = "mlx-community/whisper-large-v3-turbo"   # модель Whisper; у parakeet и gigaam модель своя (meetscribe models list)
 language = "ru"
 min_track_db = -55.0                   # дорожка тише этого — считаем пустой

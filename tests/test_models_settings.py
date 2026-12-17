@@ -13,7 +13,7 @@ from meetscribe.asr.gigaam import words_from_tokens
 from meetscribe.asr.parakeet import words_from_sentences
 from meetscribe.cli import main
 from meetscribe.config import load_config
-from meetscribe.config_edit import (ASR_BACKENDS, GLOSSARY_MAX_TERMS, ConfigEditError, parse_value, set_in_file, set_value,
+from meetscribe.config_edit import (ASR_BACKENDS, BENCH_ONLY, GLOSSARY_MAX_TERMS, ConfigEditError, parse_value, set_in_file, set_value,
                                     snapshot, validate)
 from meetscribe.modelstore import ModelError, Repo, get_spec, list_models
 from meetscribe.util import read_json
@@ -41,13 +41,14 @@ self_name = "Матвей"
 
 def test_backend_is_checked_against_known_models(tmp_path):
     assert list(ASR_BACKENDS) == modelstore.model_ids()         # список в config_edit и реестр моделей не расходятся
+    assert list(BENCH_ONLY) == [m.id for m in modelstore.MODELS if not m.selectable]
     p = tmp_path / "config.toml"
     p.write_text(CONFIG, encoding="utf-8")
     set_value(p, "asr.backend", "gigaam")
     text = p.read_text(encoding="utf-8")
     assert 'backend = "gigaam"   # whisper_mlx | parakeet | gigaam' in text
     assert load_config(p).asr.backend == "gigaam"
-    for bad in ("whisper", "GigaAM", "", "gigaam; rm -rf", 5):
+    for bad in ("whisper", "GigaAM", "", "gigaam; rm -rf", 5, "whisper_mlx"):     # Whisper — только для сравнения
         with pytest.raises(ConfigEditError):
             set_value(p, "asr.backend", bad)
     assert load_config(p).asr.backend == "gigaam"               # после отказов файл не изменился
@@ -407,7 +408,13 @@ def test_cli_models_list_json(cfg, capsys, monkeypatch, tmp_path):
     c = ["--config", str(cfg.root / "config.toml")]
     assert main(c + ["models", "list", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
+    assert out["selected"] == "gigaam" and [m["id"] for m in out["models"]] == ["parakeet", "gigaam"]   # Whisper — для сравнения
+    conf = cfg.root / "config.toml"
+    conf.write_text(conf.read_text(encoding="utf-8") + '[asr]\nbackend = "whisper_mlx"\n', encoding="utf-8")
+    assert main(c + ["models", "list", "--json"]) == 0              # выбран руками в файле — виден, чтобы было понятно
+    out = json.loads(capsys.readouterr().out)
     assert out["selected"] == "whisper_mlx" and [m["id"] for m in out["models"]] == ["whisper_mlx", "parakeet", "gigaam"]
+    assert out["models"][0]["selectable"] is False and out["models"][2]["selectable"] is True
     w = out["models"][0]
     assert w["downloaded"] and w["size_bytes"] == 100 and w["verified"]["session"] == "s" and w["selected"]
     assert not out["models"][1]["downloaded"] and out["models"][1]["verified"] is None
@@ -628,10 +635,11 @@ def test_pipeline_downloads_selected_model_before_asr(cfg, monkeypatch):
 
     state["downloaded"] = False
     Pipeline(cfg, asr=FakeAsr(), log=lambda s: None)._ensure_model(step)     # бэкенд подставлен — модель не нужна
-    custom = replace(cfg, asr=replace(cfg.asr, model="mlx-community/whisper-small"))
+    custom = replace(cfg, asr=replace(cfg.asr, backend="whisper_mlx", model="mlx-community/whisper-small"))
     Pipeline(custom, log=lambda s: None)._ensure_model(step)                 # своя модель Whisper — её качает mlx-whisper
     assert calls == ["gigaam"]
-    Pipeline(cfg, log=lambda s: None)._ensure_model(step)                    # штатная Whisper — качаем сами
+    whisper = replace(cfg, asr=replace(cfg.asr, backend="whisper_mlx"))
+    Pipeline(whisper, log=lambda s: None)._ensure_model(step)                # штатная Whisper — качаем сами
     assert calls == ["gigaam", "whisper_mlx"]
 
 

@@ -39,6 +39,7 @@ class ModelSpec:
     extra: str              # extra в pyproject.toml, который его ставит
     uses_glossary: bool
     note: str
+    selectable: bool = True  # False — только для сравнения моделей (bench, compare): в настройках не выбирается
 
     @property
     def repo(self) -> str:
@@ -53,7 +54,9 @@ MODELS: tuple[ModelSpec, ...] = (
         id="whisper_mlx", title="Whisper large-v3-turbo",
         repos=(Repo("mlx-community/whisper-large-v3-turbo", ("config.json", "weights.safetensors")),),
         size_mb=1614, package="mlx_whisper", extra="whisper", uses_glossary=True,
-        note="MLX. Многоязычная; глоссарий подсказывает ей слова при распознавании.",
+        note="MLX. Многоязычная. Только для сравнения моделей (bench, compare): встречи ею не обрабатываются — "
+             "медленнее остальных и занимает до 10 ГБ памяти.",
+        selectable=False,
     ),
     ModelSpec(
         id="parakeet", title="Parakeet TDT v3",
@@ -280,6 +283,7 @@ def model_status(spec: ModelSpec, selected: str, checks: dict, cache: Path | Non
         "repo": spec.repo,
         "note": spec.note,
         "uses_glossary": spec.uses_glossary,
+        "selectable": spec.selectable,
         "selected": spec.id == selected,
         # без пакета Python модель не запустится, даже если веса скачаны
         "installed": importlib.util.find_spec(spec.package) is not None,

@@ -406,7 +406,7 @@ def test_summary_model_is_not_an_asr_model(cfg, capsys, monkeypatch, tmp_path):
     assert modelstore.local_snapshot(spec.repo) is None
     assert main(["--config", str(cfg.root / "config.toml"), "models", "list", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert [m["id"] for m in out["models"]] == modelstore.model_ids()
+    assert [m["id"] for m in out["models"]] == [m.id for m in modelstore.MODELS if m.selectable]
     s = out["summary"]
     assert s["enabled"] is False and s["backend"] == "local" and [b["id"] for b in s["backends"]] == list(minutes.BACKENDS)
     local = s["backends"][-1]
