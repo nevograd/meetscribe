@@ -53,8 +53,10 @@ class Qwen3Asr:
         self._session = Session(model=str(folder))
 
     def set_bias(self, items: list[str], weight: float = 0.0) -> dict:
-        """Подсказка: термины в запрос модели (фоновое знание, а не подмена слов). Вес у неё не задаётся."""
-        self.context = ", ".join(dict.fromkeys(i.strip() for i in items if i.strip()))
+        """Подсказка: термины в запрос модели (фоновое знание, а не подмена слов). Вес у неё не задаётся.
+        Формат — слова через пробел, как в документации пакета: список через запятую модель на части кусков
+        переписывала в ответ целиком."""
+        self.context = " ".join(dict.fromkeys(i.strip() for i in items if i.strip()))
         return {"phrases": len(items), "weight": 0.0, "chars": len(self.context)}
 
     def transcribe_segments(self, wav: Path, segments: list[tuple[float, float]]) -> list[Word]:

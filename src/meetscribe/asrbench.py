@@ -61,6 +61,7 @@ BASES = {
 DEFAULT_SYSTEMS = ("gigaam", "gigaam+glossary", "gigaam+norm", "parakeet", "whisper")
 BIASABLE = ("gigaam", "gigaam_v4_rnnt", "gigaam_v4_rnnt_raw")      # подсветка терминов — только у декодеров RNN-T
 CONTEXTUAL = ("qwen3_asr_0.6b",)        # у этих «+bias» — термины глоссария в запросе модели (без веса)
+CONTEXT_FORMAT = 2                      # как термины складываются в запрос (asr/qwen3.py); входит в ключ кэша
 BIAS_SHARE = 6 / 8                      # правило для подсветки: полнота терминов выше хотя бы в 6 окнах из 8
 _BIAS = re.compile(r"bias(?:-(canonical|aliases|both))?(?:@(\d+(?:\.\d+)?))?")
 CURRENT = "gigaam"                      # модель приложения: с ней сравнивают кандидатов
@@ -103,7 +104,7 @@ def bias_setup(cfg: Config, glossary: Glossary, spec: tuple | None) -> dict | No
     if spec[0] == "context":
         skip = {x.casefold() for x in glossary.exceptions}
         terms = [t.canonical for t in glossary.terms if t.canonical.casefold() not in skip]
-        return {"mode": "context", "weight": 0.0, "phrases": list(dict.fromkeys(terms))}
+        return {"mode": "context", "weight": 0.0, "phrases": list(dict.fromkeys(terms)), "format": CONTEXT_FORMAT}
     from .asr import bias as biasing
 
     mode = spec[0] or (cfg.asr.bias if cfg.asr.bias != "off" else "canonical")
@@ -305,7 +306,8 @@ def run(cfg: Config, plan: list[dict], glossary: Glossary, systems: list[str], o
         bias = biases.get(bias_label)
         label = backend + ("" if normalize == "off" else f" ({normalize})") + (
             "" if not bias else " +термины в запросе" if bias["mode"] == "context" else f" +подсветка {bias_label}")
-        extra = [] if bias is None else [bias["mode"], bias["weight"], bias["phrases"], _bias_version()]
+        extra = [] if bias is None else [bias["mode"], bias["weight"], bias["phrases"], _bias_version(),
+                                         *([bias["format"]] if "format" in bias else [])]
         saved = cache / (f"{backend}_{normalize}{'_' + bias_label if bias else ''}_"
                          f"{stages.digest(backend, normalize, jobs, stamp, _revision(backend), *extra)}.json")
         data = None if fresh else read_json(saved, None)

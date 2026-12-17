@@ -109,10 +109,11 @@ def report() -> dict:
 
 def describe(rep: dict) -> str:
     out = ["Модели-кандидаты — только для бенчмарка, приложение их не видит.", f"Папка: {rep['dir']}", ""]
+    width = max((len(m["id"]) for m in rep["models"]), default=16)
     for m in rep["models"]:
-        out.append(f"  {m['id']:<16} {m['size_mb'] / 1000:.1f} ГБ  {'скачана' if m['downloaded'] else 'не скачана'}")
-        out.append(f"  {'':<16} {m['title']}; {m['note']}")
-        out.append(f"  {'':<16} откуда: huggingface.co/{m['repo']}, ревизия {m['revision'][:12]}, лицензия {m['license']}")
+        out.append(f"  {m['id']:<{width}} {m['size_mb'] / 1000:.1f} ГБ  {'скачана' if m['downloaded'] else 'не скачана'}")
+        out.append(f"  {'':<{width}} {m['title']}; {m['note']}")
+        out.append(f"  {'':<{width}} откуда: huggingface.co/{m['repo']}, ревизия {m['revision'][:12]}, лицензия {m['license']}")
     left = sum(m["size_mb"] for m in rep["models"] if not m["downloaded"])
     out += ["", f"Окружение: {'готово' if rep['environment_ready'] else 'не создано'} — пакеты "
                 f"{', '.join(rep['packages'])} (около {rep['packages_mb'] / 1000:.1f} ГБ, откуда: pypi.org)",

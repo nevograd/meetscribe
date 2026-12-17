@@ -300,7 +300,7 @@ def test_qwen_gets_glossary_terms_in_its_request(tmp_path, monkeypatch):
             asrbench.parse_system(bad)
     g = gloss.loads(GLOSSARY + "  - canonical: Mango\nexceptions: [mango]\n")
     b = asrbench.bias_setup(None, g, ("context", None))
-    assert b == {"mode": "context", "weight": 0.0, "phrases": ["Pelican", "walnut"]}      # исключения не идут
+    assert b["mode"] == "context" and b["phrases"] == ["Pelican", "walnut"]             # исключения не идут
     assert asrbench._bias_label(b) == "context"
 
     from meetscribe.asr import qwen3
@@ -315,9 +315,9 @@ def test_qwen_gets_glossary_terms_in_its_request(tmp_path, monkeypatch):
     model = qwen3.Qwen3Asr(type("C", (), {"language": "ru"})())
     model._session = Session()
     monkeypatch.setattr(qwen3, "read_wav16", lambda wav: [0.0] * 16000 * 3)
-    assert model.set_bias(b["phrases"], 0) == {"phrases": 2, "weight": 0.0, "chars": len("Pelican, walnut")}
+    assert model.set_bias(b["phrases"], 0) == {"phrases": 2, "weight": 0.0, "chars": len("Pelican walnut")}
     words = model.transcribe_segments(tmp_path / "x.wav", [(0.0, 2.0)])
-    assert asked == ["Pelican, walnut"] and [w.text for w in words] == ["смотрим", "Pelican"]
+    assert asked == ["Pelican walnut"] and [w.text for w in words] == ["смотрим", "Pelican"]
     model.set_bias([], 0)
     model.transcribe_segments(tmp_path / "x.wav", [(0.0, 2.0)])
     assert asked[-1] == ""                                                    # подсказку можно снять
