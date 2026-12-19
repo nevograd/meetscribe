@@ -6,7 +6,7 @@
 и даёт назвать новых спикеров. Терминал нужен только для разработки.
 
 ## Архитектура
-- **Оболочка** — нативное приложение на Swift/SwiftUI (`MenuBarExtra`), без значка в Dock (`LSUIElement`).
+- **Оболочка** — нативное приложение на Swift/SwiftUI (`MenuBarExtra`), без значка в Dock (`LSUIElement`); пока открыто окно, приложение есть в Dock и в Cmd+Tab.
   Собирается SwiftPM из Command Line Tools (Xcode не обязателен), упаковывается в `~/Applications/Meetscribe.app`.
 - **Движок** — существующий Python-пакет `meetscribe` (модели, конвейер). Оболочка запускает его дочерним
   процессом из окружения `~/.local/share/meetscribe-venv`. Модели в Swift не переносить.

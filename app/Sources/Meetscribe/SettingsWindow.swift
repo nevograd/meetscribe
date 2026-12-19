@@ -1505,8 +1505,67 @@ final class WindowManager: NSObject, NSWindowDelegate {
     }
 
     private func bring(_ w: NSWindow) {
+        updatePresence(opening: true)
         NSApp.activate(ignoringOtherApps: true)        // у приложения без значка в Dock окна сами вперёд не выходят
         w.makeKeyAndOrderFront(nil)
+    }
+
+    private var openCount: Int { whoWindows.count + wordsWindows.count + (settingsWindow == nil ? 0 : 1) }
+
+    /// Пока открыто окно, приложение обычное — его видно в Cmd+Tab и в Dock; закрыто последнее —
+    /// снова только значок в строке меню (AppPresence).
+    private func updatePresence(opening: Bool = false) {
+        let want = AppPresence.forOpenWindows(opening ? max(openCount, 1) : openCount)
+        let policy: NSApplication.ActivationPolicy = want == .regular ? .regular : .accessory
+        guard NSApp.activationPolicy() != policy else { return }
+        if want == .regular {
+            if NSApp.mainMenu == nil { NSApp.mainMenu = Self.mainMenu() }
+            if !iconSet { NSApp.applicationIconImage = Self.appIcon(); iconSet = true }
+        }
+        NSApp.setActivationPolicy(policy)
+    }
+
+    private var iconSet = false
+
+    /// Меню в верхней строке, пока приложение обычное: без «Правки» в полях ввода не работают ⌘C, ⌘V, ⌘Z.
+    /// «Выйти» здесь нет: ⌘Q в окне настроек остановил бы запись встречи; выход — в меню значка.
+    private static func mainMenu() -> NSMenu {
+        let main = NSMenu()
+        let app = NSMenu(title: "Meetscribe")
+        app.addItem(withTitle: "Скрыть Meetscribe", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Закрыть окно", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let edit = NSMenu(title: "Правка")
+        edit.addItem(withTitle: "Отменить", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "Повторить", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Вырезать", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Скопировать", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Вставить", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Выбрать все", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        for sub in [app, edit] {
+            let item = NSMenuItem(title: sub.title, action: nil, keyEquivalent: "")
+            item.submenu = sub
+            main.addItem(item)
+        }
+        return main
+    }
+
+    /// Значок для Cmd+Tab и Dock: у сборки нет файла значка, рисуем тот же символ, что в строке меню.
+    private static func appIcon() -> NSImage {
+        let side: CGFloat = 512
+        return NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            let bg = NSBezierPath(roundedRect: rect.insetBy(dx: side * 0.1, dy: side * 0.1), xRadius: side * 0.18, yRadius: side * 0.18)
+            NSColor.systemIndigo.setFill()
+            bg.fill()
+            let config = NSImage.SymbolConfiguration(pointSize: side * 0.42, weight: .medium)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
+            if let sym = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Meetscribe")?.withSymbolConfiguration(config) {
+                let s = sym.size
+                sym.draw(in: NSRect(x: (side - s.width) / 2, y: (side - s.height) / 2, width: s.width, height: s.height))
+            }
+            return true
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -1519,5 +1578,6 @@ final class WindowManager: NSObject, NSWindowDelegate {
         whoWindows = whoWindows.filter { $0.value !== w }
         wordsWindows = wordsWindows.filter { $0.value !== w }
         w.contentViewController = nil                  // освобождает модель и останавливает проигрывание
+        updatePresence()
     }
 }

@@ -561,3 +561,12 @@ import Testing
                 == "⚠ Нет разрешения «Запись экрана», уведомления выключены — подробнее на вкладке «Система».")
     }
 }
+
+@Suite struct Presence {
+    // Окно настроек должно находиться по Cmd+Tab, а без окон приложение — только значок в строке меню.
+    @Test func regularWhileAnyWindowIsOpen() {
+        #expect(AppPresence.forOpenWindows(0) == .menuBarOnly)
+        #expect(AppPresence.forOpenWindows(1) == .regular)
+        #expect(AppPresence.forOpenWindows(3) == .regular)
+    }
+}
