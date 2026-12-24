@@ -61,8 +61,9 @@ def test_system_names():
     for bad in ("gigaam+llm", "gigaam+norm+norm", "gigaam_v5", "gigaam+bias+bias@2", "gigaam+bias-all"):
         with pytest.raises(BenchError, match="неизвестная система"):
             asrbench.parse_system(bad)
+    assert asrbench.parse_system("parakeet+bias@4") == ("parakeet", False, False, (None, 4.0))
     with pytest.raises(BenchError, match="только у"):
-        asrbench.parse_system("parakeet+bias")
+        asrbench.parse_system("whisper+bias")
 
 
 def test_protocol_lists_recordings_and_windows(tmp_path):
@@ -99,7 +100,7 @@ def test_candidate_is_compared_with_the_current_model(talk):
     text = (cfg.root / "out" / "samples.md").read_text(encoding="utf-8")
     assert "один против двух" in text and "пишем отчет для всех" in text.replace("ё", "е")
     shown = asrbench.report(res)
-    assert "gigaam_v4_rnnt против gigaam" in shown and "2 из 2 окон" in shown and "одной линии моделей" in shown
+    assert "gigaam_v4_rnnt против gigaam" in shown and "2 из 2 окон" in shown and "модели GigaAM одной линии" in shown
     assert "латиницей сразу" in shown and "отчёт" not in shown              # текста встречи в отчёте для экрана нет
     rows = list(csv.DictReader(open(cfg.root / "out" / "bench_consensus.csv", encoding="utf-8")))
     assert [r["system"] for r in rows] == ["gigaam", "gigaam_v4_rnnt", "parakeet", "whisper"] and rows[1]["terms_latin_share"] == "1.0"
@@ -328,7 +329,8 @@ def test_window_past_the_end_of_the_recording_is_left_out(talk):
 def test_qwen_gets_glossary_terms_in_its_request(tmp_path, monkeypatch):
     """У Qwen3-ASR «+bias» — правильные написания терминов в запросе модели, без способа и веса."""
     assert asrbench.parse_system("qwen3_asr_0.6b+bias+glossary") == ("qwen3_asr_0.6b", True, False, ("context", None))
-    for bad in ("qwen3_asr_0.6b+bias@3", "qwen3_asr_0.6b+bias-aliases", "parakeet+bias", "gigaam_multilingual_ctc+bias"):
+    for bad in ("qwen3_asr_0.6b+bias@3", "qwen3_asr_0.6b+bias-aliases", "whisper+bias", "gigaam_multilingual_v2+bias",
+                "fluid_speech_pro+bias"):
         with pytest.raises(asrbench.BenchError):
             asrbench.parse_system(bad)
     g = gloss.loads(GLOSSARY + "  - canonical: Mango\nexceptions: [mango]\n")
@@ -363,15 +365,63 @@ def test_words_nobody_else_wrote_are_counted():
     assert asrbench.own_words(mine, []) == 0 and asrbench.own_words([], others) == 0
 
 
-def test_multilingual_candidate_is_described_and_not_downloaded(tmp_path, monkeypatch):
+def test_new_candidates_are_described_and_not_downloaded(tmp_path, monkeypatch):
     from meetscribe.asr import get_backend
     from meetscribe.config import AsrCfg
 
     monkeypatch.setenv("MEETSCRIBE_TRIAL", str(tmp_path / "trial"))
-    c = trial.get("gigaam_multilingual_ctc")
-    assert trial.is_candidate(c.id) and len(c.revision) == 40 and "multilingual_ctc.onnx" in c.files
-    assert asrbench.parse_system("gigaam_multilingual_ctc+glossary") == ("gigaam_multilingual_ctc", True, False, None)
-    asr = get_backend(AsrCfg(backend=c.id))
-    assert asr.name == c.id
-    with pytest.raises(RuntimeError, match="не скачана"):
-        asr._load_asr()
+    files = {"gigaam_multilingual_v2": "multilingual_v2_rnnt_encoder.onnx.data", "gigaam_dev": "encoder.int8.onnx",
+             "fluid_speech_pro": "encoder-model.int8.onnx.data"}
+    for name, weights in files.items():
+        c = trial.get(name)
+        assert trial.is_candidate(name) and len(c.revision) == 40 and weights in c.files
+        assert not any(f.endswith(".py") for f in c.files)                  # код из репозитория модели не берём
+        assert asrbench.parse_system(name + "+glossary") == (name, True, False, None)
+        asr = get_backend(AsrCfg(backend=name))
+        assert asr.name == name
+        with pytest.raises(RuntimeError, match="не скачана"):
+            asr._load_asr()
+    from meetscribe import stages
+
+    assert stages.need_gb("asr:" + asrbench._need("gigaam_multilingual_v2")) == 4.5       # полные веса: ждём больше памяти
+    assert asrbench._need("gigaam_dev") == asrbench._need("gigaam_v4_rnnt") == "gigaam"
+    # дообученные модели не должны «подтверждать» свою основу
+    assert asrbench.BASES["gigaam_dev"][1] == asrbench.BASES["gigaam_v4_rnnt"][1]
+    assert asrbench.BASES["fluid_speech_pro"][1] == asrbench.BASES["parakeet"][1]
+
+
+def test_renamed_view_links_files_under_expected_names(tmp_path):
+    from meetscribe.asr.gigaam import DEV_NAMES, renamed_view
+
+    source = tmp_path / "model"
+    source.mkdir()
+    for old in DEV_NAMES.values():
+        (source / old).write_text(old, encoding="utf-8")
+    for _ in range(2):                                                      # повторный запуск не падает
+        view = renamed_view(source, DEV_NAMES, tmp_path / "views" / "dev")
+    assert {p.name for p in view.iterdir()} == set(DEV_NAMES)
+    assert (view / "v4_rnnt_encoder.onnx").read_text(encoding="utf-8") == "encoder.int8.onnx"
+    assert set(DEV_NAMES.values()) <= set(trial.get("gigaam_dev").files)
+
+
+def test_parakeet_hint_boosts_listed_words_only():
+    from meetscribe.asr.parakeet import Parakeet, plain_chars
+    from meetscribe.config import AsrCfg
+
+    assert plain_chars(" Ёж Pelican") == " еж pelican"                      # пробел остаётся: по нему граница слова
+    model = Parakeet(AsrCfg(backend="parakeet"))
+    assert model.set_bias([], 3.0) == {"phrases": 0, "weight": 3.0} and model._decoding is None
+    assert model.set_bias(["Pelican"], 0.0)["phrases"] == 0 and model._decoding is None
+    boost = pytest.importorskip("parakeet_mlx").boost
+    model._model = type("M", (), {"vocabulary": ["▁Pel", "ican", "▁па", "м", "▁Ман", "го"]})()
+    assert model.set_bias(["Pelican", "Манго"], 3.0) == {"phrases": 2, "weight": 3.0}
+    machine = model._decoding.decoding.booster
+
+    def gain(tokens):
+        state, total = machine.start, 0.0
+        for k in tokens:
+            state, delta = boost.advance(machine, state, k)
+            total += delta
+        return round(total + boost.settle(machine, state), 3)
+
+    assert gain([0, 1]) == 3.0 and gain([4, 5]) == 3.0 and gain([2, 3]) == 0.0

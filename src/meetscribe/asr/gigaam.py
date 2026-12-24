@@ -137,6 +137,10 @@ class GigaAM:
         # onnx-asr сначала ищет файлы в кэше моделей и в сеть идёт, только если их там нет.
         return onnx_asr.load_model(MODEL, providers=PROVIDERS)
 
+    def _options(self) -> dict:
+        """Добавочные параметры распознавания (язык задаётся только у многоязычной модели)."""
+        return {}
+
     def load(self) -> None:
         """Загрузить модель заранее — чтобы замер времени распознавания не включал загрузку."""
         if self._asr is None:
@@ -159,7 +163,8 @@ class GigaAM:
         words: list[Word] = []
         for i in range(0, len(segments), BATCH):
             part = segments[i:i + BATCH]
-            results = asr.recognize([sound[int(a * RATE):int(b * RATE)] for a, b in part], sample_rate=RATE)
+            results = asr.recognize([sound[int(a * RATE):int(b * RATE)] for a, b in part], sample_rate=RATE,
+                                    **self._options())
             for (a, b), res in zip(part, results):
                 if res.tokens and res.timestamps is not None:
                     words += words_from_tokens(res.tokens, res.timestamps, res.logprobs, offset=a, end=b)
@@ -167,7 +172,7 @@ class GigaAM:
 
     def transcribe(self, wav: Path, glossary: list[str], language: str) -> list[Word]:
         words: list[Word] = []
-        for seg in self._load().recognize(str(wav)):
+        for seg in self._load().recognize(str(wav), **self._options()):
             if not seg.tokens or seg.timestamps is None:
                 continue
             words += words_from_tokens(seg.tokens, seg.timestamps, seg.logprobs, offset=seg.start, end=seg.end)
@@ -188,27 +193,75 @@ class GigaAMv4(GigaAM):
     def _load_asr(self):
         import onnx_asr  # type: ignore
 
-        from ..trial import snapshot
-
-        folder = snapshot(f"gigaam_v4_{self.decoder}")
-        if folder is None:
-            raise RuntimeError(f"модель {self.name} не скачана — команда: meetscribe trial download gigaam_v4_{self.decoder}")
+        folder = candidate_folder(f"gigaam_v4_{self.decoder}")
         return onnx_asr.load_model(f"gigaam-v4-{'e2e-' if self.e2e else ''}{self.decoder}", folder, providers=PROVIDERS)
 
 
-class GigaAMMultilingual(GigaAM):
-    """GigaAM Multilingual CTC: символьная модель на десятки языков — латиницу пишет сама, пунктуации и заглавных
-    букв нет. Файлы — из папки, скачанной по команде владельца (trial.py)."""
+def candidate_folder(name: str) -> Path:
+    """Папка модели-кандидата, скачанной по команде владельца (trial.py); сама модель ничего не скачивает."""
+    from ..trial import snapshot
 
-    name = "gigaam_multilingual_ctc"
-    model_id = "istupakov/gigaam-multilingual-ctc-onnx"
+    folder = snapshot(name)
+    if folder is None:
+        raise RuntimeError(f"модель {name} не скачана — команда: meetscribe trial download {name}")
+    return folder
+
+
+class GigaAMMultilingual(GigaAM):
+    """GigaAM Multilingual v2 RNN-T с пунктуацией. Языки задаются: «ru-en» — встречи русские с английскими словами."""
+
+    name = "gigaam_multilingual_v2"
+    model_id = "istupakov/gigaam-multilingual-v2-onnx (multilingual_v2_rnnt_e2e, ru-en)"
+    language = "ru-en"
+
+    def _options(self) -> dict:
+        return {"language": self.language}
 
     def _load_asr(self):
         import onnx_asr  # type: ignore
 
-        from ..trial import snapshot
+        return onnx_asr.load_model("gigaam-multilingual-v2-e2e-rnnt", candidate_folder(self.name), providers=PROVIDERS)
 
-        folder = snapshot(self.name)
-        if folder is None:
-            raise RuntimeError(f"модель {self.name} не скачана — команда: meetscribe trial download {self.name}")
-        return onnx_asr.load_model("gigaam-multilingual-ctc", folder, providers=PROVIDERS)
+
+# файлы дообученной v4 названы не так, как их ищет onnx-asr: {имя, которое он ждёт: имя в репозитории модели}
+DEV_NAMES = {"config.json": "config.json", "v4_rnnt_encoder.onnx": "encoder.int8.onnx",
+             "v4_rnnt_e2e_decoder.onnx": "decoder.onnx", "v4_rnnt_e2e_joint.onnx": "joint.onnx",
+             "v4_rnnt_e2e_vocab.txt": "vocab.txt"}
+
+
+def renamed_view(source: Path, names: dict[str, str], view: Path) -> Path:
+    """Папка ссылок на файлы скачанной модели под другими именами; сами файлы не трогаются и не копируются."""
+    view.mkdir(parents=True, exist_ok=True)
+    for new, old in names.items():
+        link = view / new
+        link.unlink(missing_ok=True)
+        link.symlink_to((source / old).resolve())
+    return view
+
+
+class GigaAMDev(GigaAM):
+    """GigaAM v4 e2e, дообученная под ИТ-термины (сторонний репозиторий, веса int8)."""
+
+    name = "gigaam_dev"
+    model_id = "Valeriy-P/gigaam-dev-onnx (int8)"
+
+    def _load_asr(self):
+        import onnx_asr  # type: ignore
+
+        from ..trial import trial_dir
+
+        view = renamed_view(candidate_folder(self.name), DEV_NAMES, trial_dir() / "views" / self.name)
+        return onnx_asr.load_model("gigaam-v4-e2e-rnnt", view, providers=PROVIDERS)
+
+
+class FluidSpeechPro(GigaAM):
+    """Дообученный Parakeet v3 (веса int8). Распознаётся тем же путём, что GigaAM: через onnx-asr по кускам речи."""
+
+    name = "fluid_speech_pro"
+    model_id = "FluidVoice-Labs/fluid-speech-pro-onnx (int8)"
+
+    def _load_asr(self):
+        import onnx_asr  # type: ignore
+
+        return onnx_asr.load_model("nemo-conformer-tdt", candidate_folder(self.name), quantization="int8",
+                                   providers=PROVIDERS)

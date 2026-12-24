@@ -50,9 +50,23 @@ CANDIDATES: tuple[Candidate, ...] = (
          "tokenizer_config.json", "preprocessor_config.json", "model.safetensors"),
         1881, "Apache 2.0", "MLX; возможный второй распознаватель"),
     Candidate(
-        "gigaam_multilingual_ctc", "GigaAM Multilingual CTC", "istupakov/gigaam-multilingual-ctc-onnx",
-        "4c720637e4ea0ac45869423c1e361bff34bda6b7", ("config.json", "multilingual_ctc.onnx", "multilingual_vocab.txt"),
-        886, "MIT", "символьная модель на десятки языков: английские слова пишет латиницей сама; без пунктуации"),
+        "gigaam_multilingual_v2", "GigaAM Multilingual v2 RNN-T (с пунктуацией)",
+        "istupakov/gigaam-multilingual-v2-onnx", "39b9977f675ece233cb98c6a6aad03262bc47165",
+        ("config.json", "multilingual_v2_rnnt_encoder.onnx", "multilingual_v2_rnnt_encoder.onnx.data",
+         "multilingual_v2_rnnt_e2e_decoder.onnx", "multilingual_v2_rnnt_e2e_joint.onnx",
+         "multilingual_v2_rnnt_e2e_vocab.txt"),
+        3095, "MIT", "полные веса; языки задаются — берём «ru-en», английские слова пишет латиницей"),
+    Candidate(
+        "gigaam_dev", "GigaAM v4, дообученная под ИТ-термины", "Valeriy-P/gigaam-dev-onnx",
+        "a7f0ae4fc7f2d062db156ab7d4e5ba96663f8dfe",
+        ("config.json", "encoder.int8.onnx", "decoder.onnx", "joint.onnx", "vocab.txt"),
+        254, "MIT", "сжатые веса (int8); репозиторий одного человека, обучение на синтетической речи"),
+    Candidate(
+        "fluid_speech_pro", "Parakeet v3, дообученный (Fluid Speech Pro)", "FluidVoice-Labs/fluid-speech-pro-onnx",
+        "fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581",
+        ("config.json", "encoder-model.int8.onnx", "encoder-model.int8.onnx.data", "decoder_joint-model.int8.onnx",
+         "decoder_joint-model.int8.onnx.data", "vocab.txt"),
+        801, "CC BY 4.0", "сжатые веса (int8), ONNX на процессоре"),
 )
 
 

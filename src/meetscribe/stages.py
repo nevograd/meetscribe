@@ -40,6 +40,7 @@ NEED_GB = {
     "asr:gigaam": 2.0,
     "asr:whisper_mlx": 3.0,
     "asr:parakeet": 4.0,
+    "asr:gigaam_multilingual_v2": 4.5,      # кандидат из бенчмарка: полные веса, пик 4,1 ГБ
     "diar": 6.0,
     "llm": 7.0,
     "llm_small": 4.5,       # запасная модель для итогов ([summary] local_fallback_model): оценка по размеру весов

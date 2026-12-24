@@ -5,9 +5,10 @@
 
 Система — это модель и то, что с ней сделано: `<модель>[+glossary][+norm][+bias]`. Модели: gigaam (v3, модель
 приложения), parakeet, whisper и кандидаты из trial.py — gigaam_v4_rnnt, gigaam_v4_ctc (у обоих есть вариант _raw,
-«сырой» вывод без пунктуации), gigaam_multilingual_ctc и qwen3_asr_0.6b. +glossary — после правки по глоссарию,
+«сырой» вывод без пунктуации), gigaam_multilingual_v2, gigaam_dev (дообученная v4),
+fluid_speech_pro (дообученный Parakeet) и qwen3_asr_0.6b. +glossary — после правки по глоссарию,
 +norm — по копии звука с выровненной громкостью, +bias — подсказка терминами: у GigaAM подсветка в декодере
-(asr/bias.py), у Qwen3-ASR термины глоссария в запросе модели.
+(asr/bias.py), у Parakeet усиление слов в beam-декодере, у Qwen3-ASR термины глоссария в запросе модели.
 
 Как устроен прогон:
   • каждая модель работает в отдельном процессе, по одной: память возвращается системе, пик виден точно; кандидаты —
@@ -55,11 +56,13 @@ BASES = {
     "gigaam_v4_ctc": ("gigaam_v4_ctc", "gigaam_v4"), "gigaam_v4_ctc_raw": ("gigaam_v4_ctc_raw", "gigaam_v4"),
     "parakeet": ("parakeet", "parakeet"),
     "qwen3_asr_0.6b": ("qwen3_asr_0.6b", "qwen3_asr"),
-    "gigaam_multilingual_ctc": ("gigaam_multilingual_ctc", "gigaam_multilingual"),
+    "gigaam_multilingual_v2": ("gigaam_multilingual_v2", "gigaam_multilingual"),
+    "gigaam_dev": ("gigaam_dev", "gigaam_v4"),              # дообученная v4: с v4 в уравнения вместе не идёт
+    "fluid_speech_pro": ("fluid_speech_pro", "parakeet"),   # дообученный Parakeet v3 — то же семейство
     "whisper": ("whisper_mlx", "whisper"),
 }
 DEFAULT_SYSTEMS = ("gigaam", "gigaam+glossary", "gigaam+norm", "parakeet", "whisper")
-BIASABLE = ("gigaam", "gigaam_v4_rnnt", "gigaam_v4_rnnt_raw")      # подсветка терминов — только у декодеров RNN-T
+BIASABLE = ("gigaam", "gigaam_v4_rnnt", "gigaam_v4_rnnt_raw", "parakeet")   # подсказка терминов с весом
 CONTEXTUAL = ("qwen3_asr_0.6b",)        # у этих «+bias» — термины глоссария в запросе модели (без веса)
 CONTEXT_FORMAT = 2                      # как термины складываются в запрос (asr/qwen3.py); входит в ключ кэша
 BIAS_SHARE = 6 / 8                      # правило для подсветки: полнота терминов выше хотя бы в 6 окнах из 8
@@ -69,7 +72,7 @@ CURRENT = "gigaam"                      # модель приложения: с 
 WIN_SHARE = 5 / 8                       # правило решения: кандидат лучше хотя бы в 5 окнах из 8
 MAX_PEAK_GB = 6.0                       # потолок памяти для любой модели конвейера
 SAMPLES = 10
-RELATED = ("  • v3 и v4 одной линии моделей учились на похожих данных: часть ошибок у них общая, и друг друга они",
+RELATED = ("  • модели GigaAM одной линии учились на похожих данных: часть ошибок у них общая, и друг друга они",
            "    «подтверждают» чаще, чем независимые модели — смотрите и прямое сравнение при других судьях;",
            "  • «сырой» вывод пишет числа словами, а e2e — цифрами: часть расхождения с ним — отсюда.")
 
@@ -372,7 +375,8 @@ def _run_key(p: tuple, mode: str, bias: dict | None) -> tuple[str, str, str]:
 
 
 def _need(backend: str) -> str:
-    return "gigaam" if backend.startswith("gigaam") else backend
+    """Чья строка в stages.NEED_GB годится этой модели: своя, а у остальных GigaAM — строка модели приложения."""
+    return "gigaam" if backend.startswith("gigaam") and f"asr:{backend}" not in stages.NEED_GB else backend
 
 
 def _revision(backend: str) -> str:
@@ -531,7 +535,8 @@ def score(cfg: Config, glossary: Glossary, systems: list[str], parsed: dict, win
                "distances": {pair: {"windows": vals, **_round(consensus.spread(vals))} for pair, vals in sorted(pairs.items())},
                "against": compare_candidates(systems, errors, parsed, family, lead, norm_words, windows, results),
                "bias": compare_bias(systems, errors, parsed, windows, results),
-               "limits": list(consensus.LIMITS) + (list(RELATED) if {"gigaam", "gigaam_v4"} <= set(models) else [])}
+               "limits": list(consensus.LIMITS)
+               + (list(RELATED) if "gigaam" in models and {"gigaam_v4", "gigaam_multilingual"} & set(models) else [])}
     summary["samples"] = write_samples(out_dir, windows, plain, lead, table)
     unconfirmed = [{"system": s, **f} for s in live for f in results[s]["terms"].pop("unconfirmed_list")]
     with open(out_dir / "bench_unconfirmed.csv", "w", newline="", encoding="utf-8") as fh:
