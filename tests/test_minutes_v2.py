@@ -98,9 +98,9 @@ class Backend:
         return json.dumps(self.writer, ensure_ascii=False) if isinstance(self.writer, dict) else self.writer
 
 
-def run(cfg, backend=None, m=None, quality_report=None, previous=None):
+def run(cfg, backend=None, m=None, quality_report=None, previous=None, fixes=None):
     backend = backend or Backend()
-    text, report = v2.compose(backend, m or meeting(), cfg, quality_report=quality_report, previous=previous,
+    text, report = v2.compose(backend, m or meeting(), cfg, quality_report=quality_report, previous=previous, fixes=fixes,
                               proper=lambda word: word in ("Гордей", "Мария", "Иван"))        # вместо словаря имён
     return text, report, backend
 
@@ -415,3 +415,49 @@ def test_continuity_takes_previous_meeting_with_same_title(cfg):
     text = (today / f"{today.name}_итоги.md").read_text(encoding="utf-8")
     assert "## С прошлой встречи (26.11.2026)" in text
     assert "- Прислать договор с фотографом — Пётр; срок: завтра утром (сегодня обсуждали [01:10])" in text
+
+
+def test_check_list_names_words_and_refused_fixes(cfg):
+    """Под пунктами — слова, о которых программа ещё спрашивает, и правки модели, которые она не приняла."""
+    def rec(word, status, reason, at, **more):
+        return {"utterance": 2, "from": word, "to": "выдумка", "term": "выдумка", "reason": reason, "status": status,
+                "time": at, **more}
+
+    fixes = [rec("пеликен", "ask", "fuzzy", 12.0, suggestions=[{"term": "Pelican", "score": 0.8}]),
+             rec("Пеликен", "ask", "fuzzy", 40.0),                                       # то же слово — одна строка
+             rec("манга", "rejected", "llm", 5.0), rec("волна", "applied", "fuzzy", 6.0),
+             rec("груша", "kept", "answer", 7.0), rec("дыня", "rejected", "fuzzy", 8.0),
+             {"utterance": 3, "from": "слива", "to": "выдумка", "reason": "llm", "status": "rejected"}]   # без времени
+    text, report, _ = run(cfg, fixes=fixes)
+    section = text.split("## Что проверить по аудиозаписи\n")[1]
+    assert "- [00:12] Слово «пеликен» — возможно, термин «Pelican»" in section
+    assert "- [00:05] Слово «манга» — замену языковой модели программа не приняла" in section
+    assert "Слово «слива»" in section and "выдумка" not in text
+    assert not any(w in section for w in ("«волна»", "«груша»", "«дыня»", "«Пеликен»"))
+    assert [w["word"] for w in report["words_to_check"]] == ["пеликен", "манга", "слива"]
+    many = [rec(f"слово{i}", "ask", "fuzzy", float(i)) for i in range(v2.WORD_LIMIT + 3)]
+    section = run(cfg, fixes=many)[0].split("## Что проверить по аудиозаписи\n")[1]
+    assert section.count("Слово «") == v2.WORD_LIMIT and "и ещё слов: 3" in section
+
+
+def test_dropped_deadline_is_listed_and_merge_forgets_it_when_found(cfg):
+    text, _, _ = run(cfg)
+    assert "исполнитель не подтвердился текстом; срок не подтвердился текстом" in text
+
+    def one(t, who, when, check):
+        return {"type": "task", "text": "Подготовить отчёт по оранжерее", "who": who, "who_by": None, "who_note": None,
+                "when": when, "quote": "", "utterance": t, "time": float(t), "line": f"[00:{t:02d}]", "flags": [],
+                "check": check}
+
+    items, _ = v2.merge([one(1, "Иван", "до пятницы", []), one(2, None, None, [v2._lost_who("task"), v2.LOST_WHEN])], 80)
+    assert [(x["who"], x["when"], x["check"]) for x in items] == [("Иван", "до пятницы", [])]
+
+
+def test_long_check_list_keeps_doubts_about_the_words_first():
+    def one(n, check):
+        return {"type": "task", "text": f"Дело номер {n}", "line": f"[00:{n:02d}]", "time": float(n), "check": [check]}
+
+    items = [one(n, v2.LOST_WHEN) for n in range(v2.CHECK_LIMIT)] + [one(40, "в цитате слово не из словаря")]
+    section = v2._check_section(items, [])
+    assert "[00:40] Задача «Дело номер 40»" in section and "и ещё 1 —" in section
+    assert section.index("[00:00]") < section.index("[00:40]")                    # показанное идёт по времени

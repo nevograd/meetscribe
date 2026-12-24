@@ -700,7 +700,8 @@ def compose_v2(be, meeting: dict, session_dir: Path, cfg, progress: Callable[[st
         glossary = gloss.load(cfg)
     except Exception:  # noqa: BLE001 - без глоссария отчёт о качестве строится по журналу правок и словарю
         glossary = None
-    report = quality.build(meeting, cfg, load_fixes(session_dir)["fixes"], glossary)
+    fixes = load_fixes(session_dir)["fixes"]
+    report = quality.build(meeting, cfg, fixes, glossary)
     quality.save(session_dir, report)
     previous = previous_items(session_dir) if cfg.summary.continuity else None
     # Один и тот же вход — один и тот же ответ: модель на этом Mac на время извлечения работает без случайности.
@@ -708,7 +709,7 @@ def compose_v2(be, meeting: dict, session_dir: Path, cfg, progress: Callable[[st
     try:
         if saved:
             be.temp, be.top_p, be.repetition_penalty = 0.0, 1.0, 0.0
-        return minutes_v2.compose(be, meeting, cfg, progress, report, previous)
+        return minutes_v2.compose(be, meeting, cfg, progress, report, previous, fixes=fixes)
     finally:
         for k, v in saved.items():
             setattr(be, k, v)

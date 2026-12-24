@@ -46,7 +46,9 @@ MIN_LINE_WORDS = 3             # реплики из одного-двух сл�
 REVISE_SCORE = 60.0            # решения об одном и том же: при словах пересмотра позднее заменяет раннее
 PAIR_SCORE = 35.0              # пара «пересмотрено», предложенная моделью, должна быть хотя бы об одном и том же
 WORDING_SCORE = 55.0           # новая формулировка должна остаться тем же пунктом
-CHECK_LIMIT = 20               # сколько строк в разделе «Что проверить по аудиозаписи»
+CHECK_LIMIT = 20               # сколько пунктов в разделе «Что проверить по аудиозаписи»
+WORD_LIMIT = 10                # и сколько слов под ним
+LOST_WHEN = "срок не подтвердился текстом"
 EXTRACT_TOKENS = 1500
 WRITE_TOKENS = 2000
 RETRY = "\n\nПредыдущий ответ не разобрался как JSON. Верни только JSON, без пояснений и без текста вокруг."
@@ -395,6 +397,11 @@ def check_when(when: str | None, around: str) -> str | None:
 _DOUBT = {"term_candidate": "слово, похожее на термин", "unknown_word": "слово не из словаря"}
 
 
+def _lost_who(kind: str) -> str:
+    """Пометка о снятом имени: у задачи это исполнитель, у остальных пунктов — тот, кто это сказал."""
+    return ("исполнитель не подтвердился" if kind == "task" else "имя не подтвердилось") + " текстом"
+
+
 def _doubts(quote: str, marks: list[dict[str, list[str]]]) -> list[str]:
     """Что в цитате под вопросом: «слово не из словаря: …». Сомнение в другом месте длинной реплики пункта не
     касается — иначе под вопросом оказывается половина итогов, и раздел «Что проверить» перестают читать."""
@@ -444,8 +451,10 @@ def verify(meeting: dict, chunk: dict, item: dict, labels: dict[str, str], peopl
     if reasons:
         out["flags"].append("uncertain")
         out["check"].append("в цитате " + ", ".join(reasons))
-    if "who_removed" in note and item["type"] == "task":
-        out["check"].append("исполнитель не подтвердился текстом")
+    if "who_removed" in note:
+        out["check"].append(_lost_who(item["type"]))
+    if "when_removed" in note:
+        out["check"].append(LOST_WHEN)
     return out, note
 
 
@@ -499,6 +508,9 @@ def merge(items: list[dict], duplicate_score: float) -> tuple[list[dict], dict]:
                 late["when"] = late["when"] or early["when"]
                 late["flags"] = sorted(set(late["flags"]) | set(early["flags"]))
                 late["check"] = list(dict.fromkeys(late["check"] + early["check"]))
+                # у одной из копий имя или срок подтвердились — пометка другой копии уже не про этот пункт
+                lost = ([_lost_who(late["type"])] if late["who"] else []) + ([LOST_WHEN] if late["when"] else [])
+                late["check"] = [c for c in late["check"] if c not in lost]
                 for other in items:                         # пересмотр указывал на раннюю запись — теперь на эту
                     if other.get("revised_by") == i:
                         other["revised_by"] = j
@@ -658,7 +670,55 @@ def _section(title: str, rows: list[dict], by_id: dict[int, dict], prefix: Calla
     return f"## {title}\n" + "\n".join(_bullet(x, by_id, prefix(x)) for x in rows)
 
 
-def render(items: list[dict], title: str, summary: str, previous: dict | None = None) -> str:
+def word_checks(meeting: dict, fixes: list[dict] | None) -> list[dict]:
+    """Слова для раздела «Что проверить» из журнала правок: вопросы «Что это за слово?», на которые нет ответа, и
+    правки языковой модели, которые программа не приняла. Предложенное моделью написание не повторяется: оно
+    отклонено как раз потому, что ничем не подтверждено, а модель читает чужую речь."""
+    utts = meeting.get("utterances", [])
+    out: dict[str, dict] = {}
+    asked = [f for f in fixes or [] if f.get("status") == "ask"]
+    refused = [f for f in fixes or [] if f.get("status") == "rejected" and f.get("reason") == "llm"]
+    for f in asked + refused:
+        word = " ".join(str(f.get("from") or "").split())
+        at, n = f.get("time"), f.get("utterance")
+        if not isinstance(at, (int, float)):
+            at = utts[n - 1].get("start") if isinstance(n, int) and 0 < n <= len(utts) else None
+        if not word or at is None or norm(word) in out:
+            continue
+        term = next((x.get("term") for x in f.get("suggestions") or [] if x.get("term")), f.get("term"))
+        out[norm(word)] = {"word": word, "time": round(float(at), 1),
+                           "kind": "ask" if f.get("status") == "ask" else "rejected",
+                           "term": term if f.get("status") == "ask" else None}
+    return sorted(out.values(), key=lambda x: (x["kind"] != "ask", x["time"]))
+
+
+def _check_section(items: list[dict], words: list[dict]) -> str:
+    """Раздел «Что проверить по аудиозаписи»: сначала пункты итогов, под ними — отдельные слова."""
+    checks = [x for x in items if x["check"]]
+    shown = checks
+    if len(checks) > CHECK_LIMIT:              # не всё влезает — сначала сомнения в самом тексте, а не в имени и сроке
+        lost = {LOST_WHEN, _lost_who("task"), _lost_who("")}
+        shown = sorted(checks, key=lambda x: (set(x["check"]) <= lost, x["time"]))[:CHECK_LIMIT]
+        shown.sort(key=lambda x: x["time"])
+    lines = [f"- {x['line']} {TYPE_RU[x['type']].capitalize()} «{_short(x['text'])}» — {'; '.join(x['check'])}"
+             for x in shown]
+    if len(checks) > len(shown):
+        lines.append(f"- и ещё {len(checks) - len(shown)} — полный список в файле отчёта (.report.debug.json)")
+    said = " ".join(c for x in shown for c in x["check"])
+    rest = [w for w in words if f"«{w['word']}»" not in said]          # слово из цитаты уже названо у пункта
+    for w in sorted(rest[:WORD_LIMIT], key=lambda x: x["time"]):
+        if w["kind"] == "ask":
+            what = f"возможно, термин «{w['term']}»" if w["term"] else "возможно, термин"
+        else:
+            what = "замену языковой модели программа не приняла"
+        lines.append(f"- [{fmt_ts(w['time'])}] Слово «{_short(w['word'], 40)}» — {what}")
+    if len(rest) > WORD_LIMIT:
+        lines.append(f"- и ещё слов: {len(rest) - WORD_LIMIT} — полный список в файле отчёта (.report.debug.json)")
+    return "\n".join(lines) or "Сомнительных мест программа не нашла."
+
+
+def render(items: list[dict], title: str, summary: str, previous: dict | None = None,
+           words: list[dict] | None = None) -> str:
     """Разделы итогов из проверенных пунктов. Первая строка — «Название: …», как в обычных итогах."""
     by_id = {x["id"]: x for x in items}
     kind = lambda t: [x for x in items if x["type"] == t]                         # noqa: E731
@@ -671,15 +731,6 @@ def render(items: list[dict], title: str, summary: str, previous: dict | None = 
             for x in tasks)
     else:
         table = "Не зафиксировано."
-    checks = [x for x in items if x["check"]]
-    if checks:
-        lines = [f"- {x['line']} {TYPE_RU[x['type']].capitalize()} «{_short(x['text'])}» — {'; '.join(x['check'])}"
-                 for x in checks[:CHECK_LIMIT]]
-        if len(checks) > CHECK_LIMIT:
-            lines.append(f"- и ещё {len(checks) - CHECK_LIMIT} — полный список в файле отчёта (.report.debug.json)")
-        check_text = "\n".join(lines)
-    else:
-        check_text = "Сомнительных мест программа не нашла."
     parts = [f"Название: {title}" if title else "",
              "## Кратко\n" + (summary or _plain_summary(items)),
              _section("Принятые решения", kind("decision"), by_id),
@@ -689,7 +740,7 @@ def render(items: list[dict], title: str, summary: str, previous: dict | None = 
         parts.append(_previous_section(previous))
     open_rows = sorted(kind("open_question") + kind("risk"), key=lambda x: x["time"])
     parts += [_section("Что осталось открытым", open_rows, by_id, lambda x: "Риск: " if x["type"] == "risk" else ""),
-              "## Что проверить по аудиозаписи\n" + check_text]
+              "## Что проверить по аудиозаписи\n" + _check_section(items, words or [])]
     return "\n\n".join(p for p in parts if p)
 
 
@@ -738,11 +789,12 @@ def _previous_section(previous: dict) -> str:
 
 def compose(backend, meeting: dict, cfg, progress: Callable[[str], None] = lambda m: None,
             quality_report: dict | None = None, previous: tuple[list[dict], str] | None = None,
-            proper: Callable | None = None) -> tuple[str, dict]:
+            proper: Callable | None = None, fixes: list[dict] | None = None) -> tuple[str, dict]:
     """Итоги с доказательствами: (текст разделов с первой строкой «Название: …», отчёт для .report.debug.json).
 
     quality_report — отчёт quality.build (сомнительные реплики и неуверенно опознанные голоса);
     previous — (пункты прошлой встречи с тем же названием, когда она была) для раздела «С прошлой встречи»;
+    fixes — записи журнала правок терминов: из них в «Что проверить» попадают вопросы и непринятые правки;
     proper — «это имя собственное?» для проверки текста модели (по умолчанию — словарь, если он установлен).
     """
     from . import lexicon, quality
@@ -835,9 +887,11 @@ def compose(backend, meeting: dict, cfg, progress: Callable[[str], None] = lambd
                         "items": len(items), **{t: sum(1 for x in items if x["type"] == t) for t in TYPES}}
     report["writer"] = writer
     report["items"] = items
+    words = word_checks(meeting, fixes)
+    report["words_to_check"] = words
     if carried:
         report["previous"] = carried
-    return render(items, title, summary, carried), report
+    return render(items, title, summary, carried, words), report
 
 
 def footer(report: dict) -> str:
